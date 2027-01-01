@@ -493,29 +493,65 @@ class LiveText:
 
     def __init__(self, path):
         """Raises OSError if the file can't be read."""
-        self.path = os.path.expanduser(path)
+        self.path = os.path.abspath(os.path.expanduser(path))
         self.lines = deque(maxlen=500)
         self.fresh = deque(maxlen=100)     # new lines, shown first
         self.alpha = []                    # every character seen so far
         self.index = {}
         self.wait = 0.0
-        self.offset = 0
+        self.first = 0                     # where in the file self.data starts
+        self.data = b""                    # the last part of the file, as read
+        self.unfinished = False            # is the last of self.lines half a line?
         self.stamp = None
-        self._read(0)
+        self._read()
 
-    def _read(self, start):
+    def _read(self):
         if not os.path.isfile(self.path):
             raise FileNotFoundError(f"no such file: {self.path}")
         with open(self.path, "rb") as f:
             st = os.fstat(f.fileno())
-            first = max(start, st.st_size - self.TAIL)
+            if self.data and 0 <= st.st_size - self.first - len(self.data) <= self.TAIL:
+                f.seek(self.first)
+                data = f.read(st.st_size - self.first)
+                if data.startswith(self.data):
+                    self.stamp = (st.st_size, st.st_mtime_ns)
+                    self._append(data)
+                    return
+            # new, or not just longer: start over
+            first = max(0, st.st_size - self.TAIL)
             f.seek(first)
             data = f.read(self.TAIL)
         self.stamp = (st.st_size, st.st_mtime_ns)
+        if first and b"\n" in data:        # don't start in the middle of a line
+            cut = data.index(b"\n") + 1
+            first += cut
+            data = data[cut:]
+        self.first = first
+        self.data = data
+        self.lines.clear()
+        self.fresh.clear()
         end = data.rfind(b"\n") + 1
-        self.offset = first + end
-        if start:
-            data = data[:end]              # leave an unfinished line for later
+        self.lines.extend(self._parse(data[:end]))
+        half = self._parse(data[end:])
+        self.lines.extend(half)
+        self.unfinished = bool(half)
+
+    def _append(self, data):
+        """data is self.data with something added."""
+        start = self.data.rfind(b"\n") + 1
+        end = data.rfind(b"\n") + 1
+        if end > start:                    # otherwise wait for the whole line
+            if self.unfinished:
+                self.lines.pop()
+                self.unfinished = False
+            new = self._parse(data[start:end])
+            self.lines.extend(new)
+            self.fresh.extend(new)
+        cut = max(0, len(data) - self.TAIL)
+        self.first += cut
+        self.data = data[cut:]
+
+    def _parse(self, data):
         out = []
         for raw in data.decode("utf-8", "replace").splitlines():
             line = "".join(c if _bad_char(c) is None else " " for c in raw)
@@ -526,12 +562,7 @@ class LiveText:
                     if c not in self.index:
                         self.index[c] = len(self.alpha)
                         self.alpha.append(c)
-        if start:
-            self.fresh.extend(out)
-        else:
-            self.lines.clear()
-            self.fresh.clear()
-        self.lines.extend(out)
+        return out
 
     def update(self, dt):
         """Look for changes once a second."""
@@ -542,7 +573,7 @@ class LiveText:
         try:
             st = os.stat(self.path)
             if (st.st_size, st.st_mtime_ns) != self.stamp:
-                self._read(self.offset if st.st_size > self.stamp[0] else 0)
+                self._read()
         except OSError:
             pass                           # keep showing what we have
 
@@ -924,6 +955,8 @@ class App:
         """Each drop spells a line of the live text."""
         if not drop.text:
             drop.text = self.live.next_line(self.rng) + " "
+            if self.direction in ("left", "up"):
+                drop.text = drop.text[::-1]    # drawn from its end, so it reads normally
         c = drop.text[0]
         drop.text = drop.text[1:]
         if c not in self.live.index:       # the space after a one-word line
@@ -1325,8 +1358,12 @@ class App:
                     value = f"{label}: {value}"
             room = max(1, W - len(head) - 4)
             if len(value) > room:          # while typing, the end matters
-                value = (value[-room:] if selected and self.editing is not None
-                         else value[:max(0, room - 1)] + "~")
+                if selected and self.editing is not None:
+                    value = value[-room:]
+                elif key == "source" and room > 1:    # the file name matters
+                    value = "~" + value[1 - room:]
+                else:
+                    value = value[:max(0, room - 1)] + "~"
             tail = f"{left} {value} {right}"
             if selected:
                 row = line(head + tail, BOX_SELECTED)
@@ -1660,7 +1697,7 @@ class App:
         """Change an option of the other pages. OSError: unreadable source."""
         if key == "source":
             self.live = LiveText(value) if value else None
-            self.source = value
+            self.source = self.live.path if value else ""
             self._reroll()
             self.build_preview()
         elif key == "message":
