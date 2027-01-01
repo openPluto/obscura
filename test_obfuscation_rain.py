@@ -1656,6 +1656,31 @@ class FakeMsvcrt:
         return self.q.pop(0) if self.q else ""
 
 
+class RealisticMsvcrt:
+    """msvcrt as it behaves in a real console: one getwch() per half of a
+    special key, but kbhit() does not report a second half that is pending."""
+
+    def __init__(self):
+        self.keys = []      # unread key presses: "m", or prefix + code
+        self.second = ""    # second half of a special key already started
+
+    def press(self, key):
+        self.keys.append(key)
+
+    def kbhit(self):
+        return bool(self.keys)
+
+    def getwch(self):
+        if self.second:
+            ch, self.second = self.second, ""
+            return ch
+        if not self.keys:
+            raise AssertionError("getwch() would block")
+        key = self.keys.pop(0)
+        self.second = key[1:]
+        return key[0]
+
+
 @unittest.skipUnless(rain.IS_WIN, "Windows-only msvcrt key reader test")
 class TestReadKeysWindows(unittest.TestCase):
 
@@ -1694,6 +1719,25 @@ class TestReadKeysWindows(unittest.TestCase):
     def test_mixed_queue(self):
         self.assertEqual(self._read(["m", "\xe0", "P", "1", "\x1b", "\xe0", "M", "q"]),
                          ["m", "DOWN", "1", "ESC", "RIGHT", "q"])
+
+    @unittest.expectedFailure
+    def test_arrow_keys_when_kbhit_hides_second_half(self):
+        """BUG: read_keys drops the prefix when kbhit() is false after it, so
+        the code letter is read later as a plain key: RIGHT arrives as 'M' and
+        toggles the menu instead of changing the value."""
+        fake = RealisticMsvcrt()
+        app = make_app()
+        got = []
+        with mock.patch.object(rain, "msvcrt", fake, create=True):
+            for key in ("m", "\xe0M", "\xe0M", "\xe0K", "\xe0P", "\xe0H"):
+                fake.press(key)
+                keys = rain.read_keys()
+                got.append(keys)
+                for k in keys:
+                    app.handle_key(k)
+        self.assertEqual(got, [["m"], ["RIGHT"], ["RIGHT"], ["LEFT"], ["DOWN"], ["UP"]])
+        self.assertTrue(app.menu_open)
+        self.assertEqual(app.theme_idx, 1)
 
     def test_key_maps(self):
         self.assertEqual(rain._WIN_KEYS, {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"})
