@@ -501,7 +501,7 @@ class LiveText:
         self.wait = 0.0
         self.first = 0                     # where in the file self.data starts
         self.data = b""                    # the last part of the file, as read
-        self.unfinished = False            # is the last of self.lines half a line?
+        self.unfinished = 0                # how many of the last lines are half a line
         self.stamp = None
         self._read()
 
@@ -534,16 +534,16 @@ class LiveText:
         self.lines.extend(self._parse(data[:end]))
         half = self._parse(data[end:])
         self.lines.extend(half)
-        self.unfinished = bool(half)
+        self.unfinished = min(len(half), len(self.lines))   # \r can split it
 
     def _append(self, data):
         """data is self.data with something added."""
         start = self.data.rfind(b"\n") + 1
         end = data.rfind(b"\n") + 1
         if end > start:                    # otherwise wait for the whole line
-            if self.unfinished:
+            for _ in range(self.unfinished):
                 self.lines.pop()
-                self.unfinished = False
+            self.unfinished = 0
             new = self._parse(data[start:end])
             self.lines.extend(new)
             self.fresh.extend(new)
