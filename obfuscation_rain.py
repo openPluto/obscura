@@ -14,8 +14,11 @@ Keys:
     P          pause / resume the rain
     C          show / hide a clock made of rain
     D          depth: dimmer, slower rain in the background
+    G          glitches on / off
+    T          typing mode: every key sends a ripple (Tab: menu, Esc: leave)
     Q or Esc   quit
 
+The menu has several pages: Tab or a mouse click switches between them.
 Settings changed while it runs are remembered for the next start.
 
 No third-party packages are required.
@@ -34,6 +37,7 @@ import sys
 import textwrap
 import time
 import unicodedata
+from collections import deque
 
 IS_WIN = os.name == "nt"
 
@@ -204,6 +208,44 @@ MSG_HIDDEN, MSG_IN, MSG_HOLD, MSG_OUT = 5.0, 3.0, 5.0, 3.0
 # The first is the normal rain, which stays as it is.
 DEPTH_LAYERS = [(1.0, 1.0), (0.7, 0.6), (0.45, 0.9)]
 
+DIRECTIONS = [("down", "Down"), ("up", "Up"), ("left", "Left"), ("right", "Right")]
+TIMERS = [("off", "Off"), ("countdown", "Countdown"), ("pomodoro", "Pomodoro")]
+
+# Values the menu steps through; the command line allows others too
+CYCLE_STEPS = [0, 10, 20, 30, 60, 300, 900]                     # seconds
+MINUTE_STEPS = [1, 3, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120]
+FOCUS_STEPS = [15, 20, 25, 30, 40, 45, 50, 60, 90]
+BREAK_STEPS = [3, 5, 10, 15, 20, 30]
+MAX_MINUTES = 24 * 60
+POMODOROS = 4            # focus rounds before the long break (3x as long)
+TIMER_FLASH = 6.0        # seconds the digits blink when a phase ends
+
+RIPPLE_LIFE = 1.6        # seconds
+RIPPLE_SPEED = 14.0      # rows per second
+MAX_RIPPLES = 24
+MAX_TEXT = 200           # longest text that can be typed in the menu
+
+# Menu pages after the first one: (title, [(option, label), ...])
+MENU_PAGES = [
+    ("Look", None),
+    ("Effects", [("direction", "Direction"), ("depth", "Depth"),
+                 ("glitch", "Glitches"), ("ripples", "Typing mode"),
+                 ("clock", "Clock"), ("cycle", "Change theme")]),
+    ("Words", [("message", "Hidden message"), ("source", "Live text file")]),
+    ("Timer", [("timer", "Timer"), ("minutes", "Countdown"),
+               ("focus", "Focus"), ("rest", "Break"), ("restart", "Start again")]),
+]
+PAGE_HINTS = {
+    "ripples": "  Every key makes a ripple. Tab: menu, Esc: leave",
+    "message": "  Enter: type it. Put | between several messages",
+    "source": "  Enter: type the path of a text or log file",
+    "timer": "  Pomodoro: focus and breaks. P pauses it",
+    "cycle": "  Fades to another theme by itself",
+}
+# Options remembered in effects.json, next to settings.json
+REMEMBERED = ("direction", "depth", "glitch", "clock", "cycle", "message",
+              "source", "minutes", "focus", "rest")
+
 # 3x5 clock font, one string per row
 CLOCK_FONT = {
     "0": ("###", "# #", "# #", "# #", "###"),
@@ -365,7 +407,12 @@ def save_settings(path, changes):
     except OSError:
         return False    # saving now would drop the settings we can't see
     merged.update(changes)
-    data = {k: _option_id(OPTION_TABLES[k][i]) for k, i in merged.items()}
+    return _write_json(path, {k: _option_id(OPTION_TABLES[k][i])
+                              for k, i in merged.items()})
+
+
+def _write_json(path, data):
+    """Replace the file in one step. Return False if that fails."""
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -381,10 +428,135 @@ def save_settings(path, changes):
         return False
 
 
+def effects_file(settings_file):
+    return os.path.join(os.path.dirname(settings_file), "effects.json")
+
+
+def _read_effects(path):
+    """Return the remembered effects as {option: value}, skipping bad values.
+
+    Raises OSError if the file exists and can't be read.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    def number(v, lowest, highest):
+        return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and lowest <= v <= highest)
+
+    found = {}
+    for key in REMEMBERED:
+        v = data.get(key)
+        if key == "direction":
+            good = v in [d[0] for d in DIRECTIONS]
+        elif key in ("depth", "glitch", "clock"):
+            good = isinstance(v, bool)
+        elif key == "cycle":
+            good = v == 0 and v is not False or number(v, MIN_CYCLE, 1e9)
+        elif key == "message":
+            good = isinstance(v, list) and all(
+                isinstance(m, str) and m.strip() and _bad_char(m) is None for m in v)
+        elif key == "source":
+            good = isinstance(v, str)
+        else:
+            good = number(v, 1 / 60, MAX_MINUTES)
+        if good:
+            found[key] = v
+    return found
+
+
+def load_effects(path):
+    try:
+        return _read_effects(path)
+    except OSError:
+        return {}
+
+
+def save_effects(path, changes):
+    try:
+        merged = _read_effects(path)
+    except OSError:
+        return False
+    merged.update(changes)
+    return _write_json(path, merged)
+
+
+class LiveText:
+    """The lines of a text file, kept up to date while the file changes."""
+
+    TAIL = 65536
+
+    def __init__(self, path):
+        """Raises OSError if the file can't be read."""
+        self.path = os.path.expanduser(path)
+        self.lines = deque(maxlen=500)
+        self.fresh = deque(maxlen=100)     # new lines, shown first
+        self.alpha = []                    # every character seen so far
+        self.index = {}
+        self.wait = 0.0
+        self.offset = 0
+        self.stamp = None
+        self._read(0)
+
+    def _read(self, start):
+        if not os.path.isfile(self.path):
+            raise FileNotFoundError(f"no such file: {self.path}")
+        with open(self.path, "rb") as f:
+            st = os.fstat(f.fileno())
+            first = max(start, st.st_size - self.TAIL)
+            f.seek(first)
+            data = f.read(self.TAIL)
+        self.stamp = (st.st_size, st.st_mtime_ns)
+        end = data.rfind(b"\n") + 1
+        self.offset = first + end
+        if start:
+            data = data[:end]              # leave an unfinished line for later
+        out = []
+        for raw in data.decode("utf-8", "replace").splitlines():
+            line = "".join(c if _bad_char(c) is None else " " for c in raw)
+            line = " ".join(line.split())
+            if line:
+                out.append(line)
+                for c in line:
+                    if c not in self.index:
+                        self.index[c] = len(self.alpha)
+                        self.alpha.append(c)
+        if start:
+            self.fresh.extend(out)
+        else:
+            self.lines.clear()
+            self.fresh.clear()
+        self.lines.extend(out)
+
+    def update(self, dt):
+        """Look for changes once a second."""
+        self.wait += dt
+        if self.wait < 1.0:
+            return
+        self.wait = 0.0
+        try:
+            st = os.stat(self.path)
+            if (st.st_size, st.st_mtime_ns) != self.stamp:
+                self._read(self.offset if st.st_size > self.stamp[0] else 0)
+        except OSError:
+            pass                           # keep showing what we have
+
+    def next_line(self, rng):
+        if self.fresh:
+            return self.fresh.popleft()
+        return rng.choice(self.lines)
+
+
 class Drop:
-    __slots__ = ("y", "speed", "last_row", "layer")
+    __slots__ = ("y", "speed", "last_row", "layer", "text")
 
     def __init__(self, y, speed, layer=1.0):
+        self.text = None          # what is left of its line of live text
         self.layer = layer        # brightness; below 1.0 = further away
         self.y = y
         self.speed = speed
@@ -418,6 +590,33 @@ class App:
         self.fade_time = 0.0
         self.overlay = {}         # cell -> (glyph or "", lowest, highest style)
         self.overlay_key = None
+        self.messages = []        # shown in turn, if there are several
+        self.message_no = 0
+        self.direction = "down"
+        self.live = None          # LiveText
+        self.source = ""
+        self.ripples = False      # typing mode
+        self.waves = []           # [row, column, age]
+        self.glitch = False
+        self.glitch_rows = {}     # row -> columns it is shifted by
+        self.glitch_wait = 3.0
+        self.glitch_left = 0.0
+        self.timer = "off"
+        self.minutes = 25
+        self.focus = 25
+        self.rest = 5
+        self.timer_phase = ""
+        self.timer_left = 0.0
+        self.timer_round = 1
+        self.timer_flash = 0.0
+        self.bell = False
+        self.effects_changed = set()
+        self.page = 0
+        self.page_row = 0
+        self.editing = None       # text being typed in the menu
+        self.notice = ""          # problem with the last typed text
+        self.line_tags = []
+        self.tab_cells = {}       # column on the top border -> page
         self.menu_open = False
         self.menu_row = 0
         self.preview = ""
@@ -444,11 +643,31 @@ class App:
         lo, hi = DENSITIES[self.density_idx]["base"]
         self.base = [rng.uniform(lo, hi) for _ in range(n)]
         self.energy = self.base.copy()
-        alpha_len = len(CHARSETS[self.charset_idx][2])
+        alpha_len = len(self._alpha())
         self.ch = [rng.randrange(alpha_len) for _ in range(n)]
         self.head = bytearray(n)
         self.prev_ch = ["\x00"] * n
         self.prev_st = [-1] * n
+
+    def _alpha(self):
+        """The characters the rain is made of; self.ch holds indexes into it."""
+        if self.live is not None and self.live.lines:
+            return self.live.alpha
+        return CHARSETS[self.charset_idx][2]
+
+    def _reroll(self):
+        a = len(self._alpha())
+        self.ch = [self.rng.randrange(a) for _ in range(self.cols * self.rows)]
+        for lane in self.drops:
+            for d in lane:
+                d.text = None
+        self.invalidate()
+
+    def _lanes(self):
+        """(number of lanes, their length) for the current direction."""
+        if self.direction in ("left", "right"):
+            return self.rows, self.cols
+        return self.cols, self.rows
 
     def invalidate(self):
         n = self.cols * self.rows
@@ -469,7 +688,8 @@ class App:
 
     def _spawn(self, initial):
         if initial:
-            y = self.rng.uniform(-self.rows, self.rows)
+            length = self._lanes()[1]
+            y = self.rng.uniform(-length, length)
         else:
             y = -self.rng.uniform(0.5, 6.0)
         return Drop(y, self.rng.uniform(6.0, 15.0))
@@ -479,7 +699,7 @@ class App:
         self.drops = []
         if self.depth:
             rng = self.rng
-            for _ in range(self.cols):
+            for _ in range(self._lanes()[0]):
                 col = []
                 for layer, share in DEPTH_LAYERS:
                     if rng.random() < cfg["col_prob"] * share:
@@ -490,7 +710,7 @@ class App:
                             col.append(d)
                 self.drops.append(col)
             return
-        for _ in range(self.cols):
+        for _ in range(self._lanes()[0]):
             if self.rng.random() < cfg["col_prob"]:
                 self.drops.append([self._spawn(True) for _ in range(cfg["drops"])])
             else:
@@ -509,7 +729,7 @@ class App:
         self.init_drops()
 
     def build_preview(self):
-        alpha = CHARSETS[self.charset_idx][2]
+        alpha = self._alpha()
         self.preview = "".join(self.rng.choice(alpha) for _ in range(96))
 
     # -------------------------------------------------------------- palette
@@ -611,7 +831,13 @@ class App:
         n = cols * rows
         cfg = DENSITIES[self.density_idx]
         rng = self.rng
-        alpha_len = len(CHARSETS[self.charset_idx][2])
+        if self.live is not None:
+            had_text = bool(self.live.lines)
+            self.live.update(dt)
+            if bool(self.live.lines) != had_text:
+                self._reroll()
+        live = self.live if self.live is not None and self.live.lines else None
+        alpha_len = len(self._alpha())
         ch = self.ch
         energy = self.energy
         base = self.base
@@ -620,9 +846,11 @@ class App:
 
         if self.cycle:
             self._update_cycle(dt)
-        if self.message or self.clock:
+        if self.message or self.clock or self.timer_phase:
             self._update_message(dt)
             self.build_overlay()
+        if self.glitch:
+            self._update_glitch(dt)
 
         # 1) background "static": chars flicker and re-roll their dim glow
         k = cfg["mutate"] * n * dt
@@ -632,32 +860,48 @@ class App:
         lo, hi = cfg["base"]
         for _ in range(k_int):
             i = rng.randrange(n)
-            ch[i] = rng.randrange(alpha_len)
+            if live is None:          # live text should stay readable
+                ch[i] = rng.randrange(alpha_len)
             b = rng.uniform(lo, hi)
             base[i] = b
             if energy[i] < b:
                 energy[i] = b
 
         # 2) drops fall, rewriting cells they enter and flagging the head
+        length = self._lanes()[1]
+        fall_mult = speed_mult
+        if self.direction == "down":
+            origin, along, across = 0, cols, 1
+        elif self.direction == "up":
+            origin, along, across = (rows - 1) * cols, -cols, 1
+        else:
+            fall_mult *= 2            # cells are about twice as high as wide
+            if self.direction == "right":
+                origin, along, across = 0, 1, cols
+            else:
+                origin, along, across = cols - 1, -1, cols
         for c, dl in enumerate(self.drops):
             for d in dl:
-                d.y += d.speed * speed_mult * dt
+                d.y += d.speed * fall_mult * dt
                 row = math.floor(d.y)
                 while d.last_row < row:
                     d.last_row += 1
                     rr = d.last_row
-                    if 0 <= rr < rows:
-                        i = rr * cols + c
+                    if 0 <= rr < length:
+                        i = origin + rr * along + c * across
                         if d.layer < 1.0:
                             # far away: no bright head, hidden by nearer trails
                             if energy[i] < d.layer:
-                                ch[i] = rng.randrange(alpha_len)
+                                ch[i] = (rng.randrange(alpha_len) if live is None
+                                         else self._live_char(d))
                                 energy[i] = d.layer
                             continue
-                        ch[i] = rng.randrange(alpha_len)
+                        ch[i] = (rng.randrange(alpha_len) if live is None
+                                 else self._live_char(d))
                         energy[i] = 1.0
                         head[i] = 1
-                if d.y > rows + 2:
+                if d.y > length + 2:
+                    d.text = None
                     d.y = -rng.uniform(0.5, 6.0)
                     d.speed = rng.uniform(6.0, 15.0) * d.layer
                     d.last_row = math.floor(d.y)
@@ -673,14 +917,150 @@ class App:
                     e = b
                 energy[i] = e
 
+        if self.waves:
+            self._update_ripples(dt)
+
+    def _live_char(self, drop):
+        """Each drop spells a line of the live text."""
+        if not drop.text:
+            drop.text = self.live.next_line(self.rng) + " "
+        c = drop.text[0]
+        drop.text = drop.text[1:]
+        if c not in self.live.index:       # the space after a one-word line
+            self.live.index[c] = len(self.live.alpha)
+            self.live.alpha.append(c)
+        return self.live.index[c]
+
+    # ------------------------------------------------------------- effects
+    def add_ripple(self, row=None, col=None):
+        if row is None:
+            row = self.rng.randrange(self.rows)
+            col = self.rng.randrange(self.cols)
+        self.waves.append([row, col, 0.0])
+        del self.waves[:-MAX_RIPPLES]
+
+    def _update_ripples(self, dt):
+        cols = self.cols
+        alive = []
+        for wave in self.waves:
+            row, col, age = wave
+            age += dt
+            if age >= RIPPLE_LIFE:
+                continue
+            wave[2] = age
+            alive.append(wave)
+            inner = max(0.0, (age - dt)) * RIPPLE_SPEED - 0.5
+            outer = age * RIPPLE_SPEED + 0.5
+            glow = 1.0 - age / RIPPLE_LIFE
+            for r in range(max(0, int(row - outer)), min(self.rows, int(row + outer) + 2)):
+                dy = abs(r - row)
+                if dy > outer:
+                    continue
+                far = int(2 * math.sqrt(outer * outer - dy * dy))
+                near = int(2 * math.sqrt(inner * inner - dy * dy)) if inner > dy else 0
+                for dx in range(near, far + 1):
+                    for c in {col - dx, col + dx}:
+                        if 0 <= c < cols:
+                            i = r * cols + c
+                            if self.energy[i] < glow:
+                                self.energy[i] = glow
+                            if glow > 0.5:
+                                self.head[i] = 1
+        self.waves = alive
+
+    def _update_glitch(self, dt):
+        """Now and then, shift a few bands of rows sideways for a moment."""
+        rng = self.rng
+        if self.glitch_left > 0.0:
+            self.glitch_left -= dt
+            if self.glitch_left <= 0.0:
+                self.glitch_rows = {}
+                self.glitch_wait = rng.uniform(2.0, 8.0)
+                return
+        else:
+            self.glitch_wait -= dt
+            if self.glitch_wait > 0.0:
+                return
+            self.glitch_left = rng.uniform(0.15, 0.45)
+        if self.glitch_rows and rng.random() < 0.5:
+            return                         # hold the picture for a few frames
+        self.glitch_rows = {}
+        for _ in range(rng.randint(1, 4)):
+            top = rng.randrange(self.rows)
+            shift = rng.choice((-1, 1)) * rng.randint(2, 12)
+            for r in range(top, min(self.rows, top + rng.randint(1, 4))):
+                self.glitch_rows[r] = shift
+
+    # --------------------------------------------------------------- timer
+    def start_timer(self):
+        """(Re)start the chosen timer, or stop it."""
+        self.timer_round = 1
+        self.timer_flash = 0.0
+        if self.timer == "countdown":
+            self.timer_phase = "TIMER"
+            self.timer_left = self.minutes * 60.0
+        elif self.timer == "pomodoro":
+            self.timer_phase = "FOCUS"
+            self.timer_left = self.focus * 60.0
+        else:
+            self.timer_phase = ""
+        self.build_overlay()
+
+    def tick_timer(self, seconds):
+        """Real time has passed (unlike update(), which limits long frames)."""
+        if not self.timer_phase or self.paused:
+            return
+        self.timer_flash = max(0.0, self.timer_flash - seconds)
+        if self.timer_phase == "DONE":
+            return
+        self.timer_left -= seconds
+        while self.timer_left <= 0.0:
+            self.timer_flash = TIMER_FLASH
+            self.bell = True
+            if self.timer_phase == "TIMER":
+                self.timer_phase = "DONE"
+                self.timer_left = 0.0
+                return
+            if self.timer_phase == "FOCUS":
+                last = self.timer_round >= POMODOROS
+                self.timer_phase = "LONG BREAK" if last else "BREAK"
+                self.timer_left += self.rest * 60.0 * (3 if last else 1)
+            else:
+                last = self.timer_phase == "LONG BREAK"
+                self.timer_round = 1 if last else self.timer_round + 1
+                self.timer_phase = "FOCUS"
+                self.timer_left += self.focus * 60.0
+
+    def _timer_text(self):
+        left = math.ceil(self.timer_left)
+        if left >= 3600:
+            return f"{left // 3600}:{left // 60 % 60:02d}:{left % 60:02d}"
+        return f"{left // 60:02d}:{left % 60:02d}"
+
+    def _timer_label(self):
+        if self.timer == "pomodoro" and self.timer_phase == "FOCUS":
+            return f"FOCUS {self.timer_round}/{POMODOROS}"
+        return self.timer_phase
+
     # ---------------------------------------------------- message and clock
     def _update_message(self, dt):
         if not self.message:
             return
         before = self.msg_time
         self.msg_time = (before + dt) % (MSG_HIDDEN + MSG_IN + MSG_HOLD + MSG_OUT)
-        if not self.msg_order or self.msg_time < before:
+        if self.msg_time < before and len(self.messages) > 1:
+            self.message_no = (self.message_no + 1) % len(self.messages)
+            self.message = self.messages[self.message_no]
+        if len(self.msg_order) != len(self.message) or self.msg_time < before:
             self.msg_order = [self.rng.random() for _ in self.message]
+
+    def set_messages(self, messages):
+        self.messages = list(messages)
+        self.message_no = 0
+        self.message = self.messages[0] if self.messages else ""
+        self.msg_time = MSG_HIDDEN - 2.0
+        self.msg_order = []
+        self.build_overlay()
 
     def _message_level(self):
         """How much of the message is there, 0..1."""
@@ -714,9 +1094,16 @@ class App:
 
     def build_overlay(self):
         """Work out which cells the message and the clock take over."""
-        text = time.strftime("%H:%M") if self.clock else ""
-        level = self._message_level() if self.message else 0.0
-        key = (text, level, self.cols, self.rows)
+        label = ""
+        blink = False
+        if self.timer_phase:
+            text = self._timer_text()
+            label = self._timer_label()
+            blink = self.timer_flash > 0.0 and int(self.timer_flash * 4) % 2 == 1
+        else:
+            text = time.strftime("%H:%M") if self.clock else ""
+        level = self._message_level() if self.message and self.msg_order else 0.0
+        key = (text, label, blink, self.message, level, self.cols, self.rows)
         if key == self.overlay_key:
             return
         self.overlay_key = key
@@ -726,8 +1113,12 @@ class App:
         lines = self._message_lines() if self.message else []
         # the message keeps its place while hidden, so the clock doesn't move
         below = len(lines) + 1 if lines else 0
+        if label:
+            below += 2
         clock = self._clock_rows(text, rows - 2 - below) if text else []
         gap = 1 if clock and lines else 0
+        if label:
+            gap += 2
         top = max(0, (rows - len(clock) - gap - len(lines)) // 2)
 
         lit = {}        # (row, column) -> (glyph or "", dimming around it 0..1)
@@ -735,8 +1126,11 @@ class App:
         for y, line in enumerate(clock):
             left = (cols - len(line)) // 2
             for x, px in enumerate(line):
-                if px != " ":
+                if px != " " and not blink:
                     lit[top + y, left + x] = ("" if pixels else px, 1.0)
+        for x, letter in enumerate(label):
+            if letter != " ":
+                lit[top + len(clock) + 1, (cols - len(label)) // 2 + x] = (letter, 1.0)
         if level > 0.0:
             n = 0
             for y, line in enumerate(lines):
@@ -842,6 +1236,10 @@ class App:
                     foot = candidate
                     break
         tagged.append(("footer", fit([(foot, BOX_DIM)])))
+        return self._fit_height(tagged, max_lines, self.menu_row)
+
+    def _fit_height(self, tagged, max_lines, selected):
+        """Drop the least important lines until the menu fits."""
         if max_lines is not None:
             limit = max(0, int(max_lines))
 
@@ -863,7 +1261,7 @@ class App:
                         if t.startswith("option:")]
                 rem = None
                 for i, t in reversed(opts):
-                    if int(t.split(":", 1)[1]) != self.menu_row:
+                    if int(t.split(":", 1)[1]) != selected:
                         rem = i
                         break
                 if rem is None and opts:
@@ -877,7 +1275,101 @@ class App:
                     tagged.pop()
                 else:
                     break
+        self.line_tags = [tag for tag, _ln in tagged]
         return [ln for _tag, ln in tagged]
+
+    def _effect_value(self, key):
+        """What the menu shows for an option on the other pages."""
+        if key == "direction":
+            return dict(DIRECTIONS)[self.direction]
+        if key == "timer":
+            return dict(TIMERS)[self.timer]
+        if key == "cycle":
+            if not self.cycle:
+                return "Off"
+            if self.cycle >= 60 and self.cycle % 60 == 0:
+                return f"every {self.cycle / 60:g} min"
+            return f"every {self.cycle:g} s"
+        if key in ("minutes", "focus", "rest"):
+            return f"{getattr(self, key):g} min"
+        if key == "message":
+            return " | ".join(self.messages or [self.message]) or "none"
+        if key == "source":
+            return self.source or "none"
+        if key == "restart":
+            return "Enter"
+        return "On" if getattr(self, key) else "Off"
+
+    def _page_lines(self, W, max_lines=None):
+        """Like _menu_lines, for the pages after the first."""
+        title, options = MENU_PAGES[self.page]
+
+        def line(text, style):
+            return [(text[:W].ljust(W), style)] if W else []
+
+        tagged = [("title", line(f"OBSCURA RAIN // {title.upper()}".center(W), BOX_TITLE)),
+                  ("blank", line("", BOX_TEXT))]
+        label_w = 15 if W >= 36 else 0
+        for idx, (key, label) in enumerate(options):
+            selected = idx == self.page_row
+            text_row = key in ("message", "source")
+            left, right = ("[", "]") if text_row or key == "restart" else ("<", ">")
+            value = self._effect_value(key)
+            if selected and self.editing is not None:
+                value = self.editing + "_"
+            if label_w:
+                head = f" {'>' if selected else ' '} {label:<{label_w}} "
+            else:
+                head = f" {'>' if selected else ' '} "
+                if not text_row or self.editing is None or not selected:
+                    value = f"{label}: {value}"
+            room = max(1, W - len(head) - 4)
+            if len(value) > room:          # while typing, the end matters
+                value = (value[-room:] if selected and self.editing is not None
+                         else value[:max(0, room - 1)] + "~")
+            tail = f"{left} {value} {right}"
+            if selected:
+                row = line(head + tail, BOX_SELECTED)
+            else:
+                tail = tail[:max(0, W - len(head))].ljust(W - len(head))
+                row = [(t, st) for t, st in ((head[:W], BOX_LABEL), (tail, BOX_VALUE)) if t]
+            tagged.append((f"option:{idx}", row))
+        for _ in range(6 - len(options)):
+            tagged.append(("blank", line("", BOX_TEXT)))
+        hint = self.notice or PAGE_HINTS.get(options[self.page_row][0], "")
+        tagged.append(("preview", line(hint, BOX_VALUE)))
+        if self.editing is not None:
+            foots = ("  Type the text   Enter save   Esc cancel", "  Enter save  Esc cancel")
+        else:
+            foots = ("  UP/DOWN move   LEFT/RIGHT change   Tab page   Esc close",
+                     "  Arrows  Enter  Tab page  Esc close", "  Tab page  Esc close",
+                     "Esc close")
+        foot = next((f for f in foots if len(f) <= W), foots[-1])
+        tagged.append(("footer", line(foot, BOX_DIM)))
+        return self._fit_height(tagged, max_lines, self.page_row)
+
+    def _add_tabs(self, cells, top, left, box_w):
+        """Write the page names on the top border."""
+        self.tab_cells = {}
+        names = [f" {title} " for title, _options in MENU_PAGES]
+        if sum(len(n) + 1 for n in names) + 3 <= box_w:
+            parts = [(n, k) for k, n in enumerate(names)]
+        elif box_w >= 15:
+            last = len(names)
+            parts = [(" <", (self.page - 1) % last), (names[self.page], self.page),
+                     ("> ", (self.page + 1) % last)]
+        else:
+            return
+        c = left + 2
+        for text, page in parts:
+            for glyph in text:
+                style = BOX_SELECTED if page == self.page else BOX_LABEL
+                if (top, c) in cells:
+                    cells[top, c] = (glyph, style)
+                    self.tab_cells[c] = page
+                c += 1
+            if len(parts) == len(names):
+                c += 1
 
     def build_menu(self):
         cols = self.cols
@@ -894,7 +1386,10 @@ class App:
         # compact also enables the footers that are shorter than SHORT_FOOTER
         compact = W < max(classic_need, len(SHORT_FOOTER))
         if rows >= 2:
-            lines = self._menu_lines(W, compact=compact, max_lines=rows - 2)
+            if self.page:
+                lines = self._page_lines(W, max_lines=rows - 2)
+            else:
+                lines = self._menu_lines(W, compact=compact, max_lines=rows - 2)
         else:
             lines = []
         inner_h = len(lines)
@@ -924,6 +1419,7 @@ class App:
                     break
                 glyph = "└" if x == 0 else ("┘" if x == box_w - 1 else "─")
                 cells[(bottom, c)] = (glyph, BOX_BORDER)
+        self._add_tabs(cells, top, left, box_w)
         for r in range(inner_h):
             rr = top + 1 + r
             if rr >= rows:
@@ -945,15 +1441,18 @@ class App:
     def draw(self):
         cols = self.cols
         rows = self.rows
-        alpha = CHARSETS[self.charset_idx][2]
+        alpha = self._alpha()
         ch = self.ch
+        glitch = self.glitch_rows if self.glitch else None
         energy = self.energy
         head = self.head
         prev_ch = self.prev_ch
         prev_st = self.prev_st
         sgr = self.sgr
-        overlay = self.overlay if self.message or self.clock else None
-        solid = alpha.replace(" ", "")    # spaces would leave holes in the digits
+        overlay = (self.overlay if self.message or self.clock or self.timer_phase
+                   else None)
+        if overlay:       # spaces would leave holes in the digits
+            solid = [glyph for glyph in alpha if glyph != " "] or ["#"]
         # do the columns have their own colors?
         rainbow = (bool(THEMES[self.theme_idx].get("rainbow"))
                    or self.fade_from is not None)
@@ -976,26 +1475,29 @@ class App:
         for r in range(rows):
             base_i = r * cols
             skip_row = bt <= r < bt_end
+            shift = glitch.get(r, 0) if glitch else 0
             for c in range(cols):
                 if skip_row and bl <= c < bl_end:
                     continue
-                i = base_i + c
-                if head[i]:
+                i = k = base_i + c
+                if shift:                 # show another cell of this row
+                    k = base_i + (c + shift) % cols
+                if head[k]:
                     st = HEAD
                 else:
-                    lv = int(energy[i] * LEVELS)
+                    lv = int(energy[k] * LEVELS)
                     if lv >= LEVELS:
                         lv = LEVELS - 1
                     elif lv < 0:
                         lv = 0
                     st = lv
-                glyph = alpha[ch[i]]
-                if overlay and i in overlay:
-                    shown, lowest, highest = overlay[i]
+                glyph = alpha[ch[k]]
+                if overlay and k in overlay:
+                    shown, lowest, highest = overlay[k]
                     if shown:
                         glyph = shown
                     elif lowest and glyph == " ":
-                        glyph = solid[ch[i] % len(solid)]
+                        glyph = solid[ch[k] % len(solid)]
                     st = max(lowest, min(highest, st))
                 if glyph == prev_ch[i] and st == prev_st[i]:
                     continue
@@ -1037,12 +1539,27 @@ class App:
 
     # ---------------------------------------------------------------- input
     def handle_key(self, key):
-        if self.screensaver:
+        if self.screensaver or key in ("\x03", "\x04"):
             return False
+        if isinstance(key, tuple):
+            self.handle_mouse(key)
+            return True
+        if self.editing is not None:
+            self._edit_key(key)
+            return True
+        if self.ripples and not self.menu_open:
+            if key == "ESC":
+                self.ripples = False
+            elif key == "\t":
+                self.menu_open = True
+            else:
+                self.add_ripple()
+            return True
         if key in ("q", "Q", "\x03", "\x04"):
             return False
         if key in ("m", "M"):
             self.menu_open = not self.menu_open
+            self.notice = ""
             if self.menu_open:
                 self.menu_row = 0
                 self.build_preview()
@@ -1054,12 +1571,17 @@ class App:
             self.paused = not self.paused
             return True
         if key in ("c", "C"):
-            self.clock = not self.clock
-            self.build_overlay()
+            self.set_effect("clock", not self.clock)
             return True
         if key in ("d", "D"):
-            self.depth = not self.depth
-            self.init_drops()
+            self.set_effect("depth", not self.depth)
+            return True
+        if key in ("g", "G"):
+            self.set_effect("glitch", not self.glitch)
+            return True
+        if key in ("t", "T"):
+            self.ripples = not self.ripples
+            self.menu_open = self.menu_open and not self.ripples
             return True
         if key == "ESC":
             if self.menu_open:
@@ -1067,6 +1589,12 @@ class App:
                 return True
             return False
         if not self.menu_open:
+            return True
+        if key == "\t":
+            self.show_page((self.page + 1) % len(MENU_PAGES))
+            return True
+        if self.page:
+            self._page_key(key)
             return True
         n = len(OPTIONS)
         if key == "UP":
@@ -1078,6 +1606,143 @@ class App:
         elif key in ("1", "2", "3", "4"):
             self.menu_row = int(key) - 1
         return True
+
+    # ------------------------------------------------ the other menu pages
+    def show_page(self, page):
+        self.page = page
+        self.page_row = 0
+        self.editing = None
+        self.notice = ""
+
+    def _page_key(self, key):
+        options = MENU_PAGES[self.page][1]
+        if key in ("UP", "DOWN"):
+            self.page_row = (self.page_row + (1 if key == "DOWN" else -1)) % len(options)
+            self.notice = ""
+        elif key in ("LEFT", "RIGHT", "\r", "\n", " "):
+            self.change_effect(options[self.page_row][0], -1 if key == "LEFT" else 1,
+                               enter=key in ("\r", "\n", " "))
+        elif key in "123456" and int(key) <= len(options):
+            self.page_row = int(key) - 1
+            self.notice = ""
+
+    def change_effect(self, key, delta, enter=True):
+        """Step to the next value, or start typing a text."""
+        self.notice = ""
+        if key in ("message", "source"):
+            if enter:
+                self.editing = (self.source if key == "source"
+                                else " | ".join(self.messages or [self.message]))
+        elif key == "restart":
+            if enter:
+                if self.timer == "off":
+                    self.timer = "countdown"
+                self.start_timer()
+        elif key == "ripples":
+            self.ripples = not self.ripples
+        elif key in ("depth", "glitch", "clock"):
+            self.set_effect(key, not getattr(self, key))
+        elif key in ("direction", "timer"):
+            ids = [o[0] for o in (DIRECTIONS if key == "direction" else TIMERS)]
+            now = ids.index(getattr(self, key))
+            self.set_effect(key, ids[(now + delta) % len(ids)])
+        else:
+            steps = {"cycle": CYCLE_STEPS, "minutes": MINUTE_STEPS,
+                     "focus": FOCUS_STEPS, "rest": BREAK_STEPS}[key]
+            now = getattr(self, key)
+            if delta > 0:
+                value = next((v for v in steps if v > now), steps[0])
+            else:
+                value = next((v for v in reversed(steps) if v < now), steps[-1])
+            self.set_effect(key, value)
+
+    def set_effect(self, key, value, remember=True):
+        """Change an option of the other pages. OSError: unreadable source."""
+        if key == "source":
+            self.live = LiveText(value) if value else None
+            self.source = value
+            self._reroll()
+            self.build_preview()
+        elif key == "message":
+            self.set_messages(value)
+        else:
+            setattr(self, key, value)
+        if key in ("direction", "depth"):
+            self.init_drops()
+        elif key == "cycle":
+            self.cycle_time = 0.0
+            if self.fade_from is not None:
+                self.rebuild_palette()
+                self.invalidate()
+        elif key == "glitch":
+            self.glitch_rows = {}
+            self.glitch_left = 0.0
+            self.glitch_wait = 1.0
+        elif key == "clock":
+            self.build_overlay()
+        elif (key == "timer" or (key == "minutes" and self.timer == "countdown")
+              or (key in ("focus", "rest") and self.timer == "pomodoro")):
+            self.start_timer()
+        if remember and key in REMEMBERED:
+            self.effects_changed.add(key)
+
+    def _edit_key(self, key):
+        """A key press while a text is being typed."""
+        option = MENU_PAGES[self.page][1][self.page_row][0]
+        if key == "ESC":
+            self.editing = None
+        elif key in ("\r", "\n"):
+            text = self.editing.strip()
+            self.editing = None
+            self.notice = ""
+            if option == "message":
+                parts = [" ".join(part.split()) for part in text.split("|")]
+                self.set_effect("message", [part for part in parts if part])
+            else:
+                try:
+                    self.set_effect("source", text.strip('"'))
+                except (OSError, ValueError):
+                    self.notice = "  Can't read that file"
+        elif key in ("\x08", "\x7f"):
+            self.editing = self.editing[:-1]
+        elif len(key) == 1 and _bad_char(key) is None and len(self.editing) < MAX_TEXT:
+            self.editing += key
+
+    def handle_mouse(self, event):
+        """("CLICK", column, row) or ("WHEEL", -1 for up / 1 for down)."""
+        if event[0] == "WHEEL":
+            if self.menu_open and self.editing is None:
+                self.handle_key("UP" if event[1] < 0 else "DOWN")
+            return
+        _kind, col, row = event
+        if not self.menu_open:
+            if self.ripples and 0 <= row < self.rows and 0 <= col < self.cols:
+                self.add_ripple(row, col)
+            return
+        cells = self.build_menu()
+        top, left, height, width = self.menu_rect
+        if not (top <= row < top + height and left <= col < left + width):
+            return
+        if row == top:
+            if col in self.tab_cells:
+                self.show_page(self.tab_cells[col])
+            return
+        line = row - top - 1
+        if not (0 <= line < len(self.line_tags)
+                and self.line_tags[line].startswith("option:")):
+            return
+        if self.editing is not None:
+            self._edit_key("\r")           # clicking elsewhere keeps the text
+        chosen = int(self.line_tags[line].split(":")[1])
+        text = "".join(cells[row, c][0] for c in range(left + 1, left + width - 1))
+        back = text.find("<")
+        delta = -1 if back >= 0 and abs(col - (left + 1 + back)) <= 1 else 1
+        if self.page:
+            self.page_row = chosen
+            self.change_effect(MENU_PAGES[self.page][1][chosen][0], delta)
+        else:
+            self.menu_row = chosen
+            self.cycle_option(chosen, delta)
 
     def option_index(self, key):
         return {"theme": self.theme_idx, "charset": self.charset_idx,
@@ -1092,7 +1757,7 @@ class App:
         elif key == "charset":
             self.charset_idx = idx
             n = self.cols * self.rows
-            a = len(CHARSETS[idx][2])
+            a = len(self._alpha())
             self.ch = [self.rng.randrange(a) for _ in range(n)]
             self.build_preview()
             self.invalidate()
@@ -1123,6 +1788,12 @@ class App:
                              {k: self.picked.get(k, self.option_index(k))
                               for k in self.changed}):
                 self.changed.clear()
+        if self.settings_file and self.effects_changed:
+            values = {k: getattr(self, k) for k in self.effects_changed if k != "message"}
+            if "message" in self.effects_changed:
+                values["message"] = self.messages
+            if save_effects(effects_file(self.settings_file), values):
+                self.effects_changed.clear()
 
     # ------------------------------------------------------------ main loop
     def run(self):
@@ -1135,6 +1806,7 @@ class App:
             now = time.perf_counter()
             dt = now - last_t
             last_t = now
+            self.tick_timer(max(0.0, dt))
             if dt > 0.12:
                 dt = 0.12
             elif dt < 0.0:
@@ -1159,15 +1831,19 @@ class App:
 
             # save shortly after the last key press, so that closing the
             # window keeps the settings without a write per key
-            if keys and self.changed:
+            if keys and (self.changed or self.effects_changed):
                 save_at = now + SAVE_DELAY
             elif save_at is not None and now >= save_at:
                 self.save_changes()
-                save_at = now + SAVE_RETRY if self.changed else None
+                save_at = (now + SAVE_RETRY if self.changed or self.effects_changed
+                           else None)
 
             if not self.paused:
                 self.update(dt)
             frame = self.draw()
+            if self.bell:
+                self.bell = False
+                frame += "\a"
             if frame:
                 out.write(frame)
                 out.flush()
@@ -1195,6 +1871,20 @@ def _parse_posix_keys(buf):
                 if i + 3 >= n:
                     break
                 i += 4
+            elif buf[i + 1:i + 3] == b"[<":
+                # mouse: ESC [ < button ; column ; row M (pressed) or m (released)
+                m = re.match(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])", buf[i:])
+                if m is None:
+                    if re.fullmatch(rb"\x1b\[<[\d;]{0,20}", buf[i:]):
+                        break
+                    i += 3
+                    continue
+                button, x, y = (int(v) for v in m.groups()[:3])
+                if button in (64, 65):
+                    keys.append(("WHEEL", -1 if button == 64 else 1))
+                elif button == 0 and m.group(4) == b"M":
+                    keys.append(("CLICK", x - 1, y - 1))
+                i += m.end()
             elif nxt == ord("["):
                 j = i + 2
                 while j < n and not (0x40 <= buf[j] <= 0x7e):
@@ -1228,6 +1918,113 @@ def _parse_posix_keys(buf):
     return keys, buf[i:]
 
 
+_MOUSE = None        # the active WinMouse
+
+
+class WinMouse:
+    """Mouse clicks from the Windows console.
+
+    msvcrt throws mouse events away, so while this is active every event is
+    looked at first, and only key presses are left for msvcrt.
+    """
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class Record(ctypes.Structure):
+            # KEY_EVENT: key down flag first. MOUSE_EVENT: x, y, buttons, keys, flags
+            _fields_ = [("type", wintypes.WORD), ("pad", wintypes.WORD),
+                        ("x", ctypes.c_short), ("y", ctypes.c_short),
+                        ("buttons", wintypes.DWORD), ("keys", wintypes.DWORD),
+                        ("flags", wintypes.DWORD)]
+
+        self.byref = ctypes.byref
+        self.record = Record()
+        self.count = wintypes.DWORD()
+        self.mode = wintypes.DWORD()
+        self.k32 = k32 = ctypes.WinDLL("kernel32")
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        for name in ("PeekConsoleInputW", "ReadConsoleInputW"):
+            getattr(k32, name).argtypes = [wintypes.HANDLE, ctypes.POINTER(Record),
+                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        self.handle = k32.GetStdHandle(wintypes.DWORD(-10 & 0xFFFFFFFF))
+
+    def start(self):
+        global _MOUSE
+        if self.k32.GetConsoleMode(self.handle, self.byref(self.mode)):
+            # mouse input on; QuickEdit off, or clicks would select text
+            mode = (self.mode.value | 0x0010 | 0x0080) & ~0x0040
+            if self.k32.SetConsoleMode(self.handle, mode):
+                _MOUSE = self
+
+    def stop(self):
+        global _MOUSE
+        if _MOUSE is self:
+            _MOUSE = None
+            self.k32.SetConsoleMode(self.handle, self.mode.value | 0x0080)
+
+    def _next(self, read):
+        call = self.k32.ReadConsoleInputW if read else self.k32.PeekConsoleInputW
+        return bool(call(self.handle, self.byref(self.record), 1,
+                         self.byref(self.count))) and self.count.value > 0
+
+    def key_waiting(self, keys):
+        """Add mouse events to keys; True once a key press is next."""
+        while self._next(read=False):
+            ev = self.record
+            if ev.type == 1 and ev.x and msvcrt.kbhit():
+                return True
+            if not self._next(read=True):
+                return False
+            if ev.type == 2:
+                if ev.flags == 4:         # the high word is the signed distance
+                    keys.append(("WHEEL", 1 if ev.buttons & 0x80000000 else -1))
+                elif ev.flags in (0, 2) and ev.buttons & 1:
+                    keys.append(("CLICK", ev.x, ev.y))
+        return False
+
+
+class Mouse:
+    """Turns mouse input on for a while, if the terminal supports it."""
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.win = None
+
+    def _write(self, text):
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        if self.enabled:
+            if IS_WIN:
+                try:
+                    self.win = WinMouse()
+                    self.win.start()
+                except Exception:
+                    self.win = None
+            else:
+                self._write("\x1b[?1000h\x1b[?1006h")
+        return self
+
+    def __exit__(self, *exc):
+        if self.win is not None:
+            self.win.stop()
+        elif self.enabled and not IS_WIN:
+            self._write("\x1b[?1006l\x1b[?1000l")
+        return False
+
+
+def _win_key_waiting(keys):
+    return msvcrt.kbhit() if _MOUSE is None else _MOUSE.key_waiting(keys)
+
+
 def _win_second_half_pending():
     """True if getwch() still holds the code letter of a special key.
 
@@ -1248,13 +2045,15 @@ def _win_second_half_pending():
 def read_keys(any_key=False):
     """Return a list of pending key tokens: chars, or UP/DOWN/LEFT/RIGHT/ESC.
 
+    Mouse events are tuples, see App.handle_mouse.
+
     Keys without a token (F5, Delete, ...) are dropped; with any_key they are
     reported as "OTHER".
     """
     keys = []
     pressed = False
     if IS_WIN:
-        while msvcrt.kbhit():
+        while _win_key_waiting(keys):
             ch = msvcrt.getwch()
             pressed = True
             if ch in ("\x00", "\xe0"):
@@ -1354,15 +2153,26 @@ USAGE = """OBSCURA RAIN - a falling wall of obfuscated characters for your termi
 
 usage:
   python obfuscation_rain.py [--theme NAME] [--wall NAME] [--speed NAME] [--density NAME]
-                             [--message TEXT] [--cycle SECONDS] [--clock] [--depth]
-                             [--screensaver]
+                             [--direction NAME] [--message TEXT]... [--messages FILE]
+                             [--source FILE] [--timer TIME | --pomodoro FOCUS/BREAK]
+                             [--cycle SECONDS] [--clock] [--depth] [--glitch]
+                             [--ripples] [--screensaver]
 
 options:
   --theme NAME     Ghost, Matrix, Amber, Cyan, Crimson, Violet, Fire, Rainbow, Cobalt
   --wall NAME      Obfuscation, Hex, Binary, Base64, Alphanumeric, Katakana, ASCII, Symbols
   --speed NAME     Slow, Normal, Fast, Overdrive
   --density NAME   Light, Normal, Heavy, Wall
-  --message TEXT   words that appear out of the rain and dissolve again
+  --direction NAME Down, Up, Left, Right
+  --message TEXT   words that appear out of the rain and dissolve again; use it
+                   several times to show several messages in turn
+  --messages FILE  the same, with one message per line of a text file
+  --source FILE    make the rain from a text or log file, also while it changes
+  --timer TIME     countdown in large digits, such as 25m, 90s or 1h30m
+  --pomodoro F/B   study timer: F minutes of focus, B minutes of break, such as
+                   25/5; the break after every 4th round is 3 times as long
+  --glitch         parts of the screen tear for a moment now and then
+  --ripples        typing mode: every key sends a ripple through the rain
   --cycle SECONDS  fade to another theme every SECONDS seconds (5 or more)
   --clock          show the time in large digits made of rain
   --depth          dimmer, slower rain in the background
@@ -1379,14 +2189,18 @@ and list the colors from dark to bright ("head" is optional):
   {"themes": [{"name": "Mint", "colors": ["#003322", "#66ffcc"], "head": "#ffffff"}],
    "walls": [{"name": "Dots", "chars": ".:oO "}]}
 
-keys:
+keys and mouse:
   M                open / close the customize menu
+  Tab              next page of the menu: Look, Effects, Words, Timer
+  Mouse            click a page, an option, or < to go back; wheel to move
   UP / DOWN        choose a setting        (menu open)
   LEFT / RIGHT     change the value        (menu open; Enter/Space also cycles)
   R                shuffle: random theme and letter wall
   P                pause / resume the rain
   C                show / hide the clock
   D                depth on / off
+  G                glitches on / off
+  T                typing mode on / off (in it, Tab opens the menu, Esc leaves)
   Q or Esc         quit
 """
 
@@ -1446,7 +2260,41 @@ def _cycle_arg(value):
     return seconds
 
 
-def main(argv=None, settings_file=None):
+def _messages_arg(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = [line for line in f.read().splitlines() if line.strip()]
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"--messages: can't read {path!r} ({e})")
+    if not lines:
+        raise SystemExit(f"--messages: {path!r} is empty")
+    return [_message_arg(line) for line in lines]
+
+
+def _timer_arg(value):
+    """25, 25m, 90s or 1h30m, in minutes."""
+    m = re.fullmatch(r"(?:(\d{1,6})h)?(?:(\d{1,6})m?)?(?:(\d{1,6})s)?",
+                     value.strip().lower(), re.ASCII)
+    hours, minutes, seconds = (int(v or 0) for v in m.groups()) if m else (0, 0, 0)
+    total = hours * 60 + minutes + seconds / 60
+    if not 0 < total <= MAX_MINUTES:
+        raise SystemExit("--timer needs a time such as 25m, 90s or 1h30m, up to 24h")
+    return total
+
+
+def _pomodoro_arg(value):
+    m = re.fullmatch(r"\s*(\d{1,4})\s*/\s*(\d{1,4})\s*", value, re.ASCII)
+    focus, rest = (int(v) for v in m.groups()) if m else (0, 0)
+    if not (0 < focus <= MAX_MINUTES and 0 < rest <= MAX_MINUTES):
+        raise SystemExit("--pomodoro needs minutes of focus and break, such as 25/5")
+    return focus, rest
+
+
+TEXT_FLAGS = ("--message", "--messages", "--cycle", "--direction", "--source",
+              "--timer", "--pomodoro")
+
+
+def main(argv=None, settings_file=None, mouse=False):
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help", "/?") for a in args):
         print(USAGE)
@@ -1472,20 +2320,26 @@ def main(argv=None, settings_file=None):
         app.settings_file = settings_file
         for key, idx in load_settings(settings_file).items():
             app.set_option(key, idx)
+        for key, value in load_effects(effects_file(settings_file)).items():
+            try:
+                app.set_effect(key, value, remember=False)
+            except (OSError, ValueError):
+                pass                       # the live text file is gone
 
+    messages = []
     i = 0
     while i < len(args):
         arg = args[i]
         val = None
         if arg.startswith("--") and "=" in arg:
             arg, val = arg.split("=", 1)
-        if arg in ("--screensaver", "--clock", "--depth"):
+        if arg in ("--screensaver", "--clock", "--depth", "--glitch", "--ripples"):
             if val is not None:
                 raise SystemExit(f"{arg} takes no value\n\n{USAGE}")
             setattr(app, arg[2:], True)
             i += 1
             continue
-        if arg not in CLI_FLAGS and arg not in ("--message", "--cycle"):
+        if arg not in CLI_FLAGS and arg not in TEXT_FLAGS:
             raise SystemExit(f"unknown option: {arg}\n\n{USAGE}")
         if val is None:
             i += 1
@@ -1493,18 +2347,35 @@ def main(argv=None, settings_file=None):
                 raise SystemExit(f"{arg} needs a value\n\n{USAGE}")
             val = args[i]
         if arg == "--message":
-            app.message = _message_arg(val)
+            messages.append(_message_arg(val))
+        elif arg == "--messages":
+            messages += _messages_arg(val)
+        elif arg == "--direction":
+            app.direction = DIRECTIONS[_pick(DIRECTIONS, val, arg)][0]
+        elif arg == "--source":
+            try:
+                app.set_effect("source", val, remember=False)
+            except (OSError, ValueError) as e:
+                raise SystemExit(f"--source: can't read {val!r} ({e})")
+        elif arg == "--timer":
+            app.timer, app.minutes = "countdown", _timer_arg(val)
+        elif arg == "--pomodoro":
+            app.timer = "pomodoro"
+            app.focus, app.rest = _pomodoro_arg(val)
         elif arg == "--cycle":
             app.cycle = _cycle_arg(val)
         else:
             field, table = CLI_FLAGS[arg]
             app.set_option(field, _pick(table, val, arg))
         i += 1
-    if app.depth:
+    if messages:
+        app.set_messages(messages)
+    if app.depth or app.direction != "down":
         app.init_drops()
+    app.start_timer()
 
     try:
-        with Terminal():
+        with Terminal(), Mouse(mouse):
             app.run()
     except KeyboardInterrupt:
         pass
@@ -1513,8 +2384,13 @@ def main(argv=None, settings_file=None):
     return 0
 
 
+def cli():
+    """The obscura command."""
+    return main(settings_file=default_settings_file(), mouse=True)
+
+
 if __name__ == "__main__":
-    sys.exit(main(settings_file=default_settings_file()))
+    sys.exit(cli())
 
 
 
