@@ -1678,6 +1678,12 @@ class RealisticMsvcrt:
         self.second = key[1:]
         return key[0]
 
+    def ungetwch(self, ch):
+        # the pushback buffer holds one character, shared with the second half
+        if self.second:
+            raise OSError("pushback buffer is full")
+        self.second = ch
+
 
 @unittest.skipUnless(rain.IS_WIN, "Windows-only msvcrt key reader test")
 class TestReadKeysWindows(unittest.TestCase):
@@ -1735,6 +1741,40 @@ class TestReadKeysWindows(unittest.TestCase):
         self.assertEqual(got, [["m"], ["RIGHT"], ["RIGHT"], ["LEFT"], ["DOWN"], ["UP"]])
         self.assertTrue(app.menu_open)
         self.assertEqual(app.theme_idx, 1)
+
+    def _read_realistic(self, *batches):
+        """Press each batch of keys at once; return read_keys() per batch."""
+        fake = RealisticMsvcrt()
+        got = []
+        with mock.patch.object(rain, "msvcrt", fake, create=True):
+            for batch in batches:
+                for key in batch:
+                    fake.press(key)
+                got.append(rain.read_keys())
+                self.assertEqual(fake.second, "", "character left in the buffer")
+        return got
+
+    def test_second_half_probe(self):
+        fake = RealisticMsvcrt()
+        with mock.patch.object(rain, "msvcrt", fake, create=True):
+            fake.press("\xe0M")
+            self.assertEqual(fake.getwch(), "\xe0")
+            self.assertTrue(rain._win_second_half_pending())
+            self.assertEqual(fake.getwch(), "M", "the probe must not eat the code")
+            self.assertFalse(rain._win_second_half_pending())
+            self.assertEqual(fake.second, "", "the probe must be taken back")
+
+    def test_a_grave_is_ignored_without_blocking(self):
+        # a typed a-grave is "\xe0" with no second half; the fake raises if
+        # read_keys makes a getwch() call that would block a real console
+        self.assertEqual(self._read_realistic(["\xe0"], []), [[], []])
+
+    def test_arrow_right_after_a_grave(self):
+        self.assertEqual(self._read_realistic(["\xe0"], ["\xe0M"]), [[], ["RIGHT"]])
+        self.assertEqual(self._read_realistic(["\xe0", "\xe0M"]), [["RIGHT"]])
+        self.assertEqual(
+            self._read_realistic(["\xe0", "\xe0", "\xe0K", "\xe0", "m", "\x00P"]),
+            [["LEFT", "m", "DOWN"]])
 
     def test_key_maps(self):
         self.assertEqual(rain._WIN_KEYS, {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"})
