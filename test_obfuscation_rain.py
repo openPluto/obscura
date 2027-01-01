@@ -3128,7 +3128,6 @@ class TestThemeCycle(unittest.TestCase):
             app.save_changes()
         save.assert_called_once_with("unused", {"theme": picked})
 
-    @unittest.expectedFailure
     def test_themes_change_at_the_requested_interval(self):
         """BUG (#14): the timer stands still during the 2 s fade, so the themes
         change every SECONDS + 2 seconds."""
