@@ -200,8 +200,9 @@ _POSIX_KEYS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}
 # Hidden message: seconds hidden, appearing, readable, dissolving
 MSG_HIDDEN, MSG_IN, MSG_HOLD, MSG_OUT = 5.0, 3.0, 5.0, 3.0
 
-# Depth: (brightness and speed factor, share of the columns) per layer
-DEPTH_LAYERS = [(1.0, 0.5), (0.7, 0.6), (0.45, 0.9)]
+# Depth: (brightness and speed factor, share of the columns) per layer.
+# The first is the normal rain, which stays as it is.
+DEPTH_LAYERS = [(1.0, 1.0), (0.7, 0.6), (0.45, 0.9)]
 
 # 3x5 clock font, one string per row
 CLOCK_FONT = {
