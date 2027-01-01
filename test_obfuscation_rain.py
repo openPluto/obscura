@@ -2835,7 +2835,6 @@ class TestSettingsFile(unittest.TestCase):
             rain.save_settings(self.path, {"speed": 0})
         self.assertEqual(rain.load_settings(self.path).get("density"), 3)
 
-    @unittest.expectedFailure
     def test_failed_save_is_retried_without_a_key_press(self):
         """BUG (#9): after a failed save, run() waits for another key press."""
         app = make_app(10, 5)
