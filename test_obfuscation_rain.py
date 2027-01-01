@@ -21,6 +21,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -2699,6 +2700,280 @@ class TestRunLoop(unittest.TestCase):
         )
         # frame 0: now=t0, read_keys jumps to t0+0.5; spent-now=0.5 > budget -> no sleep
         self.assertEqual(clock.sleeps, [])
+
+
+# ===========================================================================
+# Remembered settings, shuffle, pause, screensaver
+# ===========================================================================
+class TestSettingsFile(unittest.TestCase):
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.path = os.path.join(folder.name, "sub", "settings.json")
+
+    def _write(self, data):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def _main(self, args, keys=()):
+        """Run main() with the settings file; press keys instead of App.run()."""
+        with TestMainCli.harness(self) as (created, _calls, _out):
+            real_enter = rain.Terminal.__enter__
+
+            def enter(term):
+                for key in keys:
+                    created[0].handle_key(key)
+                return real_enter(term)
+
+            with mock.patch.object(rain.Terminal, "__enter__", enter):
+                self.assertEqual(rain.main(list(args), settings_file=self.path), 0)
+        return created[0]
+
+    def test_round_trip_creates_folder_and_leaves_no_temp_file(self):
+        settings = {"theme": 1, "charset": 2, "speed": 3, "density": 0}
+        self.assertTrue(rain.save_settings(self.path, settings))
+        self.assertEqual(rain.load_settings(self.path), settings)
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["settings.json"])
+
+    def test_save_keeps_settings_it_was_not_asked_to_change(self):
+        rain.save_settings(self.path, {"theme": 1, "density": 3})
+        rain.save_settings(self.path, {"theme": 2})
+        self.assertEqual(rain.load_settings(self.path), {"theme": 2, "density": 3})
+
+    def test_missing_or_broken_file_is_ignored(self):
+        self.assertEqual(rain.load_settings(self.path), {})
+        for data in (b"", b"[]", b"null", b"{", b"\xff\xfe\x80", b"\0" * 20):
+            with self.subTest(data=data):
+                self._write(data)
+                self.assertEqual(rain.load_settings(self.path), {})
+                self.assertTrue(rain.save_settings(self.path, {"speed": 0}))
+                self.assertEqual(rain.load_settings(self.path), {"speed": 0})
+
+    def test_unknown_values_are_skipped(self):
+        self._write(b'{"theme": "nope", "speed": [1], "density": null, '
+                    b'"charset": "hex", "other": 1}')
+        self.assertEqual(rain.load_settings(self.path), {"charset": 1})
+
+    def test_failed_replace_reports_failure_and_cleans_up(self):
+        rain.save_settings(self.path, {"theme": 1})
+        with mock.patch.object(rain.os, "replace", side_effect=PermissionError):
+            self.assertFalse(rain.save_settings(self.path, {"theme": 2}))
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["settings.json"])
+        self.assertEqual(rain.load_settings(self.path), {"theme": 1})
+
+    def test_default_location(self):
+        var = "APPDATA" if rain.IS_WIN else "XDG_CONFIG_HOME"
+        with mock.patch.dict(os.environ, {var: self.folder}):
+            self.assertEqual(rain.default_settings_file(),
+                             os.path.join(self.folder, "obscura-rain", "settings.json"))
+
+    def test_main_without_settings_file_remembers_nothing(self):
+        with TestMainCli.harness(self) as (created, _calls, _out), \
+                mock.patch.object(rain, "save_settings") as save:
+            rain.main([])
+            created[0].changed.add("theme")
+            created[0].save_changes()
+        self.assertIsNone(created[0].settings_file)
+        save.assert_not_called()
+
+    def test_main_loads_settings_and_command_line_wins(self):
+        rain.save_settings(self.path, {"theme": 1, "charset": 2, "speed": 3, "density": 0})
+        app = self._main(["--theme", "fire"])
+        self.assertEqual(rain.THEMES[app.theme_idx]["id"], "fire")
+        self.assertEqual((app.charset_idx, app.speed_idx, app.density_idx), (2, 3, 0))
+        self.assertEqual(app.sgr[0][0], "\x1b[38;2;52;4;0m")  # palette follows the theme
+
+    def test_command_line_options_are_not_remembered(self):
+        self._main(["--theme", "fire", "--speed", "slow"])
+        self.assertEqual(rain.load_settings(self.path), {})
+        # a menu change is remembered, the other command-line option is not
+        self._main(["--theme", "fire", "--speed", "slow"], keys=["m", "RIGHT"])
+        self.assertEqual(rain.load_settings(self.path), {"theme": 7})
+
+    def test_menu_and_shuffle_changes_are_loaded_by_the_next_start(self):
+        first = self._main([], keys=["r", "m", "UP", "RIGHT"])
+        second = self._main([])
+        for key in rain.OPTION_TABLES:
+            self.assertEqual(second.option_index(key), first.option_index(key), key)
+        self.assertEqual(second.density_idx, 3)
+
+    def test_saved_once_shortly_after_the_last_key(self):
+        app = make_app(10, 5)
+        app.settings_file = self.path
+        saves = []
+        frames = [["m"], ["RIGHT"], ["RIGHT"]] + [[]] * 30
+        clock_at = []
+
+        def record(path, changes):
+            saves.append((path, dict(changes), len(clock_at)))
+            return True
+
+        real_draw = app.draw
+        app.draw = lambda: clock_at.append(1) or real_draw()
+        with mock.patch.object(rain, "save_settings", record):
+            TestRunLoop._run(self, frames + [["q"]], app=app)
+        self.assertEqual([s[:2] for s in saves], [(self.path, {"theme": 2})])
+        # last change in frame 2; SAVE_DELAY later, give or take a frame
+        self.assertAlmostEqual(saves[0][2], 2 + rain.SAVE_DELAY * rain.FPS, delta=1)
+        self.assertEqual(app.changed, set())
+
+    @unittest.expectedFailure
+    def test_unreadable_file_does_not_wipe_other_settings(self):
+        """BUG (#8): save_settings treats a read error like an empty file, so
+        the settings it was not asked to change are dropped."""
+        rain.save_settings(self.path, {"theme": 1, "density": 3})
+
+        def locked(file, mode="r", *args, **kwargs):
+            if "r" in mode:
+                raise PermissionError("file is in use")
+            return open(file, mode, *args, **kwargs)
+
+        with mock.patch.object(rain, "open", locked, create=True):
+            rain.save_settings(self.path, {"speed": 0})
+        self.assertEqual(rain.load_settings(self.path).get("density"), 3)
+
+    @unittest.expectedFailure
+    def test_failed_save_is_retried_without_a_key_press(self):
+        """BUG (#9): after a failed save, run() waits for another key press."""
+        app = make_app(10, 5)
+        app.settings_file = "unused"
+        frames = [["m"], ["RIGHT"]] + [[]] * 150 + [["q"]]  # 5 s without keys
+        with mock.patch.object(rain, "save_settings",
+                               side_effect=[False] + [True] * 200) as save:
+            TestRunLoop._run(self, frames, app=app)
+        self.assertGreaterEqual(save.call_count, 2)
+        self.assertEqual(app.changed, set())
+
+
+class TestShuffle(unittest.TestCase):
+
+    def test_always_picks_another_theme_and_wall(self):
+        app = make_app(10, 5)
+        themes, walls = set(), set()
+        for i in range(200):
+            before = (app.theme_idx, app.charset_idx)
+            self.assertTrue(app.handle_key("rR"[i % 2]))
+            self.assertNotEqual(app.theme_idx, before[0])
+            self.assertNotEqual(app.charset_idx, before[1])
+            themes.add(app.theme_idx)
+            walls.add(app.charset_idx)
+        self.assertEqual(len(themes), len(rain.THEMES))
+        self.assertEqual(len(walls), len(rain.CHARSETS))
+        self.assertEqual((app.speed_idx, app.density_idx), (1, 2))
+        self.assertEqual(app.changed, {"theme", "charset"})
+
+    def test_screen_is_correct_after_shuffle_with_and_without_menu(self):
+        app = make_app(60, 20)
+        vt = VirtualTerminal(60, 20)
+        for key in ("r", "m", "r", "DOWN", "r", "m", "r"):
+            menu_was_open = app.menu_open
+            app.handle_key(key)
+            if key == "r":
+                self.assertEqual(app.menu_open, menu_was_open)
+            app.update(0.05)
+            vt.feed(app.draw())
+            self.assertEqual(vt.cells, expected_screen(app), key)
+
+
+class TestPause(unittest.TestCase):
+
+    def test_paused_rain_stands_still_and_resumes_without_a_jump(self):
+        frames = [[], ["p"]] + [[]] * 30 + [["P"], [], ["q"]]
+        app, _clock, _out, dts, _s = TestRunLoop._run(self, frames)
+        self.assertEqual(len(dts), 3)  # frames 0, 32 and 33
+        self.assertLess(max(dts), 2.0 / rain.FPS)
+        self.assertFalse(app.paused)
+
+    def test_menu_works_while_paused(self):
+        frames = [[], ["p"], ["m"], ["RIGHT"], ["DOWN"], ["r"], ["q"]]
+        app, _clock, out, dts, _s = TestRunLoop._run(self, frames)
+        self.assertEqual(len(dts), 1)
+        self.assertTrue(app.paused)
+        self.assertTrue(app.menu_open)
+        self.assertEqual(app.menu_row, 1)
+        vt = VirtualTerminal(app.cols, app.rows)
+        vt.feed(out.getvalue())
+        self.assertEqual(vt.cells, expected_screen(app))
+
+    def test_quit_while_paused(self):
+        app = make_app(10, 5)
+        app.handle_key("p")
+        self.assertFalse(app.handle_key("q"))
+
+
+class TestScreensaver(unittest.TestCase):
+
+    def test_option_is_off_by_default_and_combines_with_others(self):
+        _rc, created, _t, _o = TestMainCli._main(self, [])
+        self.assertFalse(created[0].screensaver)
+        _rc, created, _t, _o = TestMainCli._main(
+            self, ["--wall", "hex", "--screensaver", "--theme=amber"])
+        self.assertTrue(created[0].screensaver)
+        self.assertEqual(rain.CHARSETS[created[0].charset_idx][0], "hex")
+        self.assertEqual(rain.THEMES[created[0].theme_idx]["id"], "amber")
+
+    def test_option_takes_no_value(self):
+        for arg in ("--screensaver=", "--screensaver=1"):
+            with self.assertRaises(SystemExit) as cm:
+                TestMainCli._main(self, [arg])
+            self.assertIn("takes no value", str(cm.exception))
+
+    def harness(self, size=(80, 24)):
+        return TestMainCli.harness(self, size)
+
+    def test_any_key_quits_and_changes_nothing(self):
+        for key in ("m", "r", "p", " ", "x", "UP", "ESC", "q", "OTHER"):
+            app = make_app(10, 5)
+            app.screensaver = True
+            self.assertFalse(app.handle_key(key), key)
+            self.assertFalse(app.menu_open or app.paused or app.changed, key)
+
+    def test_run_asks_for_every_key_only_in_screensaver_mode(self):
+        for saver in (False, True):
+            app = make_app(10, 5)
+            app.screensaver = saver
+            calls = []
+
+            def fake_read_keys(any_key=False):
+                calls.append(any_key)
+                return [] if len(calls) < 3 else ["q"]
+
+            with mock.patch.object(rain, "read_keys", fake_read_keys), \
+                    mock.patch.object(rain, "time", FakeClock()), \
+                    mock.patch.object(rain.shutil, "get_terminal_size",
+                                      return_value=os.terminal_size((10, 5))), \
+                    mock.patch.object(rain.sys, "stdout", RecordingOut()):
+                app.run()
+            self.assertEqual(calls, [saver] * 3)
+
+    def _read_windows(self, key):
+        fake = RealisticMsvcrt()
+        if key:
+            fake.press(key)
+        with mock.patch.object(rain, "IS_WIN", True), \
+                mock.patch.object(rain, "msvcrt", fake, create=True):
+            return rain.read_keys(any_key=True)
+
+    def test_keys_without_a_token_are_reported_on_windows(self):
+        # F5, Delete, a-grave; then a normal key, an arrow and no key at all
+        for key in ("\x00?", "\xe0S", "\xe0"):
+            self.assertEqual(self._read_windows(key), ["OTHER"])
+        self.assertEqual(self._read_windows("x"), ["x"])
+        self.assertEqual(self._read_windows("\xe0M"), ["RIGHT"])
+        self.assertEqual(self._read_windows(None), [])
+
+    def test_keys_without_a_token_are_reported_on_posix(self):
+        for chunks, expected in (([b"\x1b[15~"], ["OTHER"]), ([b"\x1b[3~"], ["OTHER"]),
+                                 ([b"x"], ["x"]), ([b"\x1b[C"], ["RIGHT"]), ([], [])):
+            with mock.patch.object(rain, "_POSIX_PENDING", b""), \
+                    mock.patch.object(rain, "IS_WIN", False), \
+                    mock.patch.object(rain, "select", FakeSelect(chunks), create=True), \
+                    mock.patch.object(rain, "os", FakeOsRead(chunks)), \
+                    mock.patch.object(rain.sys, "stdin", FakeStdin()):
+                self.assertEqual(rain.read_keys(any_key=True), expected)
 
 
 if __name__ == "__main__":
