@@ -1257,7 +1257,6 @@ class SgrStateTerminal(VirtualTerminal):
 class TestSgrStateLeaks(unittest.TestCase):
     """Colour attributes must not leak from one kind of cell into another."""
 
-    @unittest.expectedFailure
     def test_menu_background_does_not_leak_into_rain(self):
         """BUG: rain colours never reset the background, so after the menu is
         painted the rain is drawn on the menu (or selected row) background."""
@@ -1275,7 +1274,6 @@ class TestSgrStateLeaks(unittest.TestCase):
                                              and left <= rc[1] < left + bw)]
         self.assertEqual(len(leaked), 0, "rain cells with a menu background")
 
-    @unittest.expectedFailure
     def test_head_bold_does_not_leak_into_trail(self):
         """BUG: the head colour turns bold on and nothing turns it off, so all
         rain drawn after the first head is bold too."""

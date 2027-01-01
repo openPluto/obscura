@@ -612,6 +612,9 @@ class App:
                     append(f"\x1b[{r + 1};{c + 1}H")
                 key = (st, c) if rainbow else st
                 if pen != key:
+                    # SGR attributes accumulate: reset so menu background and
+                    # head bold do not leak into the next colour
+                    append("\x1b[0m")
                     append(sgr[c][st])
                     pen = key
                 append(glyph)
@@ -630,6 +633,7 @@ class App:
                 if last_r != r or last_c != c - 1:
                     append(f"\x1b[{r + 1};{c + 1}H")
                 if pen != st:
+                    append("\x1b[0m")
                     append(ui[st])
                     pen = st
                 append(glyph)
