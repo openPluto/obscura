@@ -1183,7 +1183,12 @@ def _parse_posix_keys(buf):
             if i + 1 >= n:
                 break
             nxt = buf[i + 1]
-            if nxt == ord("["):
+            if buf[i + 1:i + 3] == b"[[":
+                # Linux console F1..F5: ESC [ [ A..E
+                if i + 3 >= n:
+                    break
+                i += 4
+            elif nxt == ord("["):
                 j = i + 2
                 while j < n and not (0x40 <= buf[j] <= 0x7e):
                     j += 1

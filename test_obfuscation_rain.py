@@ -3383,7 +3383,6 @@ class TestNewOptions(unittest.TestCase):
 
 class TestLinuxConsoleKeys(unittest.TestCase):
 
-    @unittest.expectedFailure
     def test_function_keys_do_not_leak_letters(self):
         """BUG (#15): the Linux console sends ESC [ [ A..E for F1..F5; the
         letter is read as a key, so F3 toggles the clock and F4 the depth."""
