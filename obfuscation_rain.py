@@ -10,7 +10,11 @@ Keys:
     M          open / close the customize menu
     UP / DOWN  choose a setting        (menu open)
     LEFT/RIGHT change the value        (menu open; Enter / Space also cycles)
+    R          shuffle: random theme and letter wall
+    P          pause / resume the rain
     Q or Esc   quit
+
+Settings changed while it runs are remembered for the next start.
 
 No third-party packages are required.
 """
@@ -18,6 +22,7 @@ No third-party packages are required.
 from __future__ import annotations
 
 import colorsys
+import json
 import math
 import os
 import random
@@ -38,6 +43,7 @@ else:
 # Tunables
 # --------------------------------------------------------------------------
 FPS = 30
+SAVE_DELAY = 0.5     # seconds between the last change and saving the settings
 LEVELS = 16          # brightness buckets between background glow and bright trail
 HEAD = LEVELS        # style id for the leading character of a falling drop
 
@@ -159,6 +165,13 @@ OPTIONS = [
     ("density", "Density"),
 ]
 
+OPTION_TABLES = {
+    "theme": THEMES,
+    "charset": CHARSETS,
+    "speed": SPEEDS,
+    "density": DENSITIES,
+}
+
 # --------------------------------------------------------------------------
 # UI style ids (rain styles are 0..LEVELS; menu styles start at 100)
 # --------------------------------------------------------------------------
@@ -174,6 +187,60 @@ SHORT_FOOTER = "  UP/DOWN  LEFT/RIGHT  M/Esc  Q quit"
 
 _WIN_KEYS = {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}
 _POSIX_KEYS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}
+
+# --------------------------------------------------------------------------
+# Remembered settings: a small JSON file, {"theme": "matrix", ...}
+# --------------------------------------------------------------------------
+def default_settings_file():
+    if IS_WIN:
+        base = os.environ.get("APPDATA")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "obscura-rain", "settings.json")
+
+
+def _option_id(opt):
+    return opt["id"] if isinstance(opt, dict) else opt[0]
+
+
+def load_settings(path):
+    """Return {option: index}; a missing, broken or unknown value is skipped."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found = {}
+    for key, table in OPTION_TABLES.items():
+        for i, opt in enumerate(table):
+            if data.get(key) == _option_id(opt):
+                found[key] = i
+    return found
+
+
+def save_settings(path, changes):
+    """Merge {option: index} into the file. Return False if that fails."""
+    merged = load_settings(path)
+    merged.update(changes)
+    data = {k: _option_id(OPTION_TABLES[k][i]) for k, i in merged.items()}
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
 
 class Drop:
     __slots__ = ("y", "speed", "last_row")
@@ -195,6 +262,10 @@ class App:
         self.charset_idx = 0      # Obfuscation Wall
         self.speed_idx = 1        # Normal
         self.density_idx = 2      # Heavy
+        self.paused = False
+        self.screensaver = False  # any key quits
+        self.settings_file = None  # None: settings are not remembered
+        self.changed = set()      # options changed by the user, not saved yet
         self.menu_open = False
         self.menu_row = 0
         self.preview = ""
@@ -649,6 +720,8 @@ class App:
 
     # ---------------------------------------------------------------- input
     def handle_key(self, key):
+        if self.screensaver:
+            return False
         if key in ("q", "Q", "\x03", "\x04"):
             return False
         if key in ("m", "M"):
@@ -656,6 +729,12 @@ class App:
             if self.menu_open:
                 self.menu_row = 0
                 self.build_preview()
+            return True
+        if key in ("r", "R"):
+            self.shuffle()
+            return True
+        if key in ("p", "P"):
+            self.paused = not self.paused
             return True
         if key == "ESC":
             if self.menu_open:
@@ -675,30 +754,53 @@ class App:
             self.menu_row = int(key) - 1
         return True
 
-    def cycle_option(self, row, delta):
-        key = OPTIONS[row][0]
+    def option_index(self, key):
+        return {"theme": self.theme_idx, "charset": self.charset_idx,
+                "speed": self.speed_idx, "density": self.density_idx}[key]
+
+    def set_option(self, key, idx):
         if key == "theme":
-            self.theme_idx = (self.theme_idx + delta) % len(THEMES)
+            self.theme_idx = idx
             self.rebuild_palette()
             self.invalidate()
         elif key == "charset":
-            self.charset_idx = (self.charset_idx + delta) % len(CHARSETS)
+            self.charset_idx = idx
             n = self.cols * self.rows
-            a = len(CHARSETS[self.charset_idx][2])
+            a = len(CHARSETS[idx][2])
             self.ch = [self.rng.randrange(a) for _ in range(n)]
             self.build_preview()
             self.invalidate()
         elif key == "speed":
-            self.speed_idx = (self.speed_idx + delta) % len(SPEEDS)
+            self.speed_idx = idx
         elif key == "density":
-            self.density_idx = (self.density_idx + delta) % len(DENSITIES)
+            self.density_idx = idx
             self.apply_density()
+
+    def cycle_option(self, row, delta):
+        key = OPTIONS[row][0]
+        idx = (self.option_index(key) + delta) % len(OPTION_TABLES[key])
+        self.set_option(key, idx)
+        self.changed.add(key)
+
+    def shuffle(self):
+        """Switch to a random other theme and a random other letter wall."""
+        for row, (key, _label) in enumerate(OPTIONS):
+            if key in ("theme", "charset"):
+                self.cycle_option(row, self.rng.randrange(1, len(OPTION_TABLES[key])))
+
+    def save_changes(self):
+        """Remember the options changed since the last save."""
+        if self.settings_file and self.changed:
+            if save_settings(self.settings_file,
+                             {k: self.option_index(k) for k in self.changed}):
+                self.changed.clear()
 
     # ------------------------------------------------------------ main loop
     def run(self):
         out = sys.stdout
         last_t = time.perf_counter()
         budget = 1.0 / FPS
+        save_at = None
         running = True
         while running:
             now = time.perf_counter()
@@ -718,14 +820,24 @@ class App:
                 self.resize(cols, rows)
                 out.write("\x1b[2J\x1b[H")
 
-            for key in read_keys():
+            keys = read_keys(any_key=True) if self.screensaver else read_keys()
+            for key in keys:
                 if not self.handle_key(key):
                     running = False
                     break
             if not running:
                 break
 
-            self.update(dt)
+            # save shortly after the last key press, so that closing the
+            # window keeps the settings without a write per key
+            if keys and self.changed:
+                save_at = now + SAVE_DELAY
+            elif save_at is not None and now >= save_at:
+                save_at = None
+                self.save_changes()
+
+            if not self.paused:
+                self.update(dt)
             frame = self.draw()
             if frame:
                 out.write(frame)
@@ -799,12 +911,18 @@ def _win_second_half_pending():
     return False
 
 
-def read_keys():
-    """Return a list of pending key tokens: chars, or UP/DOWN/LEFT/RIGHT/ESC."""
+def read_keys(any_key=False):
+    """Return a list of pending key tokens: chars, or UP/DOWN/LEFT/RIGHT/ESC.
+
+    Keys without a token (F5, Delete, ...) are dropped; with any_key they are
+    reported as "OTHER".
+    """
     keys = []
+    pressed = False
     if IS_WIN:
         while msvcrt.kbhit():
             ch = msvcrt.getwch()
+            pressed = True
             if ch in ("\x00", "\xe0"):
                 if _win_second_half_pending():
                     code = msvcrt.getwch()
@@ -823,6 +941,7 @@ def read_keys():
                 data = os.read(sys.stdin.fileno(), 64)
                 if not data:
                     break
+                pressed = True
                 buf += data
                 parsed, buf = _parse_posix_keys(buf)
                 keys.extend(parsed)
@@ -832,6 +951,8 @@ def read_keys():
             keys.append("ESC")
             buf = b""
         _POSIX_PENDING = buf
+    if any_key and pressed and not keys:
+        keys.append("OTHER")
     return keys
 
 
@@ -899,18 +1020,25 @@ USAGE = """OBSCURA RAIN - a falling wall of obfuscated characters for your termi
 
 usage:
   python obfuscation_rain.py [--theme NAME] [--wall NAME] [--speed NAME] [--density NAME]
+                             [--screensaver]
 
 options:
   --theme NAME     Ghost, Matrix, Amber, Cyan, Crimson, Violet, Fire, Rainbow, Cobalt
   --wall NAME      Obfuscation, Hex, Binary, Base64, Alphanumeric, Katakana, ASCII, Symbols
   --speed NAME     Slow, Normal, Fast, Overdrive
   --density NAME   Light, Normal, Heavy, Wall
+  --screensaver    any key quits
   -h, --help       show this help
+
+Settings changed while it runs are remembered for the next start. The options
+above apply to one run only.
 
 keys:
   M                open / close the customize menu
   UP / DOWN        choose a setting        (menu open)
   LEFT / RIGHT     change the value        (menu open; Enter/Space also cycles)
+  R                shuffle: random theme and letter wall
+  P                pause / resume the rain
   Q or Esc         quit
 """
 
@@ -950,7 +1078,7 @@ def _pick(options, value, what):
     raise SystemExit(f"unknown {what}: {value!r}")
 
 
-def main(argv=None):
+def main(argv=None, settings_file=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help", "/?") for a in args):
         print(USAGE)
@@ -965,6 +1093,10 @@ def main(argv=None):
     except Exception:
         cols, rows = 120, 34
     app = App(cols, rows)
+    if settings_file:
+        app.settings_file = settings_file
+        for key, idx in load_settings(settings_file).items():
+            app.set_option(key, idx)
 
     i = 0
     while i < len(args):
@@ -972,6 +1104,12 @@ def main(argv=None):
         val = None
         if arg.startswith("--") and "=" in arg:
             arg, val = arg.split("=", 1)
+        if arg == "--screensaver":
+            if val is not None:
+                raise SystemExit(f"{arg} takes no value\n\n{USAGE}")
+            app.screensaver = True
+            i += 1
+            continue
         if arg not in CLI_FLAGS:
             raise SystemExit(f"unknown option: {arg}\n\n{USAGE}")
         if val is None:
@@ -981,22 +1119,7 @@ def main(argv=None):
             val = args[i]
         field, table = CLI_FLAGS[arg]
         idx = _pick(table, val, arg)
-        if field == "theme":
-            app.theme_idx = idx
-            app.rebuild_palette()
-            app.invalidate()
-        elif field == "charset":
-            app.charset_idx = idx
-            n = app.cols * app.rows
-            alph = len(CHARSETS[idx][2])
-            app.ch = [app.rng.randrange(alph) for _ in range(n)]
-            app.build_preview()
-            app.invalidate()
-        elif field == "speed":
-            app.speed_idx = idx
-        elif field == "density":
-            app.density_idx = idx
-            app.apply_density()
+        app.set_option(field, idx)
         i += 1
 
     try:
@@ -1004,11 +1127,13 @@ def main(argv=None):
             app.run()
     except KeyboardInterrupt:
         pass
+    finally:
+        app.save_changes()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(settings_file=default_settings_file()))
 
 
 
