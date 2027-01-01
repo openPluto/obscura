@@ -3086,6 +3086,24 @@ class TestThemeCycle(unittest.TestCase):
         advance(app, 12.0)
         self.assertEqual(app.theme_idx, 0)
 
+    @unittest.expectedFailure
+    def test_full_interval_passes_after_the_menu_closes(self):
+        """BUG: the timer keeps running while the menu is open, so the theme
+        can change as soon as the menu closes, even if it was just picked."""
+        for seconds_open in (1.0, 6.0):
+            for close_key in ("m", "ESC"):
+                with self.subTest(seconds_open=seconds_open, close_key=close_key):
+                    app = self._app()
+                    advance(app, 3.0)
+                    app.handle_key("m")
+                    advance(app, seconds_open)
+                    app.handle_key(close_key)
+                    self.assertFalse(app.menu_open)
+                    advance(app, 4.7)
+                    self.assertEqual(app.theme_idx, 0)
+                    advance(app, 0.6)
+                    self.assertNotEqual(app.theme_idx, 0)
+
     def test_picking_a_theme_ends_a_fade(self):
         app = self._app()
         advance(app, 5.5)
