@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import math
 import os
 import random
@@ -2972,6 +2973,405 @@ class TestScreensaver(unittest.TestCase):
                     mock.patch.object(rain, "os", FakeOsRead(chunks)), \
                     mock.patch.object(rain.sys, "stdin", FakeStdin()):
                 self.assertEqual(rain.read_keys(any_key=True), expected)
+
+
+# ===========================================================================
+# Message, theme cycle, custom themes and walls, depth, clock
+# ===========================================================================
+def advance(app, seconds, step=0.1):
+    for _ in range(round(seconds / step)):
+        app.update(step)
+
+
+def clock_at(text):
+    """Patch the module's time so that the clock shows the given time."""
+    return mock.patch.object(rain, "time", mock.Mock(strftime=lambda fmt: text))
+
+
+def screen_rows(app):
+    """Draw the whole screen and return it as a list of strings."""
+    app.invalidate()
+    vt = VirtualTerminal(app.cols, app.rows)
+    vt.feed(app.draw())
+    return ["".join(vt.cells[(r, c)][0] for c in range(app.cols))
+            for r in range(app.rows)]
+
+
+class TestMessage(unittest.TestCase):
+
+    def _app(self, text, cols=40, rows=12):
+        app = make_app(cols, rows)
+        app.set_option("charset", 2)    # Binary: letters can only be the message
+        app.message = text
+        return app
+
+    @staticmethod
+    def _letters(app):
+        return "".join(ch for row in screen_rows(app) for ch in row if ch not in "01")
+
+    def test_appears_stays_dissolves_and_returns(self):
+        app = self._app("HELLO")
+        self.assertEqual(self._letters(app), "")
+        advance(app, 3.5)
+        self.assertIn(len(self._letters(app)), range(0, 5))    # appearing
+        advance(app, 2.0)
+        self.assertEqual(self._letters(app), "HELLO")
+        advance(app, 4.0)
+        self.assertEqual(self._letters(app), "HELLO")
+        advance(app, 4.0)
+        self.assertEqual(self._letters(app), "")
+        advance(app, 9.0)
+        self.assertEqual(self._letters(app), "HELLO")
+
+    def test_short_message_is_spaced_and_centred(self):
+        app = self._app("ABC", cols=21, rows=9)
+        advance(app, 6.0)
+        row = screen_rows(app)[4]
+        self.assertEqual((row[8], row[10], row[12]), ("A", "B", "C"))
+
+    def test_long_message_wraps_between_words(self):
+        app = self._app("WAKE UP THE MATRIX HAS YOU", cols=16, rows=10)
+        advance(app, 6.0)
+        screen = "\n".join(screen_rows(app))
+        for word in app.message.split():
+            self.assertIn(word, screen)
+
+    def test_survives_resizing_to_any_size(self):
+        app = self._app("WAKE UP NEO")
+        advance(app, 6.0)
+        for size in ((1, 1), (3, 2), (5, 20), (200, 3), (60, 15)):
+            app.resize(*size)
+            self.assertEqual(len(screen_rows(app)), size[1])
+        self.assertEqual(self._letters(app), "WAKEUPNEO")
+        middle = "".join(ch for ch in screen_rows(app)[7] if ch not in "01")
+        self.assertEqual(middle, "WAKEUPNEO")
+
+    def test_stands_still_while_paused(self):
+        app = self._app("HELLO", cols=20, rows=8)
+        advance(app, 6.0)
+        before = app.msg_time
+        TestRunLoop._run(self, [["p"]] + [[]] * 20 + [["q"]], app=app)
+        self.assertEqual(app.msg_time, before)
+        self.assertEqual(self._letters(app), "HELLO")
+
+
+class TestThemeCycle(unittest.TestCase):
+
+    def _app(self, cols=10, rows=5):
+        app = make_app(cols, rows)
+        app.cycle = 5.0
+        return app
+
+    def test_off_by_default(self):
+        app = make_app(5, 3)
+        advance(app, 30.0)
+        self.assertEqual(app.theme_idx, 0)
+
+    def test_fades_from_the_old_to_the_new_theme(self):
+        app = self._app()
+        old = app.rgb[0][rain.HEAD - 1]
+        advance(app, 4.5)
+        self.assertEqual(app.theme_idx, 0)
+        advance(app, 1.5)
+        self.assertNotEqual(app.theme_idx, 0)
+        new = app._theme_rgb()[0][rain.HEAD - 1]
+        self.assertNotIn(app.rgb[0][rain.HEAD - 1], (old, new))
+        advance(app, 1.5)
+        self.assertEqual(app.rgb[0][rain.HEAD - 1], new)
+        self.assertIsNone(app.fade_from)
+
+    def test_waits_while_the_menu_is_open(self):
+        app = self._app()
+        app.handle_key("m")
+        advance(app, 12.0)
+        self.assertEqual(app.theme_idx, 0)
+
+    def test_picking_a_theme_ends_a_fade(self):
+        app = self._app()
+        advance(app, 5.5)
+        self.assertIsNotNone(app.fade_from)
+        app.set_option("theme", 2)
+        self.assertIsNone(app.fade_from)
+        self.assertEqual(app.rgb, app._theme_rgb())
+
+    def test_only_picked_themes_are_remembered(self):
+        app = self._app()
+        app.settings_file = "unused"
+        with mock.patch.object(rain, "save_settings", return_value=True) as save:
+            advance(app, 6.0)
+            app.save_changes()
+            save.assert_not_called()
+            app.handle_key("m")
+            app.handle_key("RIGHT")
+            app.handle_key("m")
+            picked = app.theme_idx
+            advance(app, 7.5)
+            self.assertNotEqual(app.theme_idx, picked)
+            app.save_changes()
+        save.assert_called_once_with("unused", {"theme": picked})
+
+    @unittest.expectedFailure
+    def test_themes_change_at_the_requested_interval(self):
+        """BUG (#14): the timer stands still during the 2 s fade, so the themes
+        change every SECONDS + 2 seconds."""
+        app = self._app()
+        changes = []
+        for step in range(1, 301):      # 30 s
+            before = app.theme_idx
+            app.update(0.1)
+            if app.theme_idx != before:
+                changes.append(step * 0.1)
+        self.assertGreaterEqual(len(changes), 2)
+        for first, second in zip(changes, changes[1:]):
+            self.assertAlmostEqual(second - first, 5.0, delta=0.25)
+
+
+class TestCustomFile(unittest.TestCase):
+
+    GOOD = {"themes": [{"name": "Mint", "colors": ["#003322", "66FFCC"]}],
+            "walls": [{"name": "Dots", "chars": ".:oO "}]}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(rain.load_custom, None)     # back to the built-in tables
+        self.path = os.path.join(folder.name, "custom.json")
+        self.settings = os.path.join(folder.name, "settings.json")
+
+    harness = TestMainCli.harness
+
+    def _write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else json.dumps(data).encode())
+
+    def _main(self, args=()):
+        with self.harness() as (created, _calls, _out):
+            self.assertEqual(rain.main(list(args), settings_file=self.settings), 0)
+        return created[0]
+
+    def _assert_only_built_in(self):
+        self.assertEqual(len(rain.THEMES), rain.BUILTIN_THEMES)
+        self.assertEqual(len(rain.CHARSETS), rain.BUILTIN_CHARSETS)
+
+    def test_themes_and_walls_are_added(self):
+        self._write(self.GOOD)
+        rain.load_custom(self.path)
+        rain.load_custom(self.path)     # replaces, does not add twice
+        self.assertEqual(len(rain.THEMES), rain.BUILTIN_THEMES + 1)
+        self.assertEqual(rain.CHARSETS[rain.BUILTIN_CHARSETS:], [("dots", "Dots", ".:oO ")])
+        theme = rain.THEMES[-1]
+        self.assertEqual(len(theme["grad"]), rain.LEVELS)
+        self.assertEqual((theme["grad"][0], theme["grad"][-1]), ((0, 51, 34), (102, 255, 204)))
+        rain.load_custom(None)
+        self._assert_only_built_in()
+
+    def test_optional_head_and_single_color(self):
+        self._write({"themes": [{"name": "One", "colors": ["#102030"], "head": "#ABCDEF"}]})
+        rain.load_custom(self.path)
+        self.assertEqual(rain.THEMES[-1]["head"], (0xAB, 0xCD, 0xEF))
+        self.assertEqual(rain.THEMES[-1]["grad"], [(16, 32, 48)] * rain.LEVELS)
+
+    def test_missing_file_is_fine(self):
+        rain.load_custom(self.path)
+        self._assert_only_built_in()
+
+    def test_unusable_files_are_rejected_and_add_nothing(self):
+        theme, wall = self.GOOD["themes"][0], self.GOOD["walls"][0]
+        for data in (b"", b"[]", b"{", b"\xff\xfe", {"themes": None}, {"walls": ["x"]},
+                     {"themes": [theme, theme]},
+                     {"themes": [{"name": "ghost", "colors": ["#000000"]}]},
+                     {"themes": [{"name": "N", "colors": []}]},
+                     {"themes": [{"name": "N", "colors": ["red"]}]},
+                     {"themes": [{"name": "N", "colors": ["#000000"], "head": 5}]},
+                     {"walls": [{"chars": "ab"}]},
+                     {"walls": [{"name": "x" * (rain.MAX_NAME + 1), "chars": "ab"}]},
+                     {"themes": [theme], "walls": [wall, {"name": "N", "chars": "   "}]},
+                     {"walls": [{"name": "N", "chars": "a\tb"}]},
+                     {"walls": [{"name": "N", "chars": "\u65e5"}]}):
+            with self.subTest(data=data):
+                self._write(data)
+                with self.assertRaises(ValueError):
+                    rain.load_custom(self.path)
+                self._assert_only_built_in()
+
+    def test_main_names_the_unusable_file(self):
+        self._write(b"{")
+        with self.assertRaises(SystemExit) as cm:
+            self._main()
+        self.assertIn(self.path, str(cm.exception))
+
+    def test_custom_options_work_on_the_command_line_and_are_remembered(self):
+        self._write(self.GOOD)
+        app = self._main(["--theme", "mint", "--wall=Dots"])
+        self.assertEqual((app.theme_idx, app.charset_idx),
+                         (rain.BUILTIN_THEMES, rain.BUILTIN_CHARSETS))
+        self.assertTrue(rain.save_settings(self.settings, {"theme": app.theme_idx}))
+        self.assertEqual(self._main().theme_idx, rain.BUILTIN_THEMES)
+        os.remove(self.path)            # the saved theme no longer exists
+        self.assertEqual(self._main().theme_idx, 0)
+
+
+class TestDepth(unittest.TestCase):
+
+    @staticmethod
+    def _drops(app):
+        return [d for column in app.drops for d in column]
+
+    def test_d_toggles_background_layers(self):
+        app = make_app(200, 10)
+        self.assertEqual({d.layer for d in self._drops(app)}, {1.0})
+        self.assertTrue(app.handle_key("d"))
+        layers = {d.layer for d in self._drops(app)}
+        self.assertEqual(layers, {layer for layer, _share in rain.DEPTH_LAYERS})
+        app.handle_key("D")
+        self.assertEqual({d.layer for d in self._drops(app)}, {1.0})
+
+    def test_far_drops_are_slower_also_after_coming_round_again(self):
+        app = make_app(60, 5)
+        app.handle_key("d")
+        for _ in range(2):
+            for d in self._drops(app):
+                self.assertTrue(6.0 * d.layer <= d.speed <= 15.0 * d.layer)
+            advance(app, 10.0)
+
+    def test_far_drops_are_dimmer_and_have_no_bright_head(self):
+        app = make_app(20, 10)
+        app.handle_key("d")
+        app.drops = [[d for d in column if d.layer < 1.0] for column in app.drops]
+        brightest = 0.0
+        for _ in range(60):
+            app.update(0.05)
+            self.assertFalse(any(app.head))
+            brightest = max(brightest, max(app.energy))
+        self.assertLessEqual(brightest, 0.7)
+        self.assertGreater(brightest, 0.5)
+
+
+class TestClock(unittest.TestCase):
+
+    @staticmethod
+    def _pixels(app):
+        """Cells of the digits, as (row, column) relative to the top left one."""
+        cells = [divmod(i, app.cols) for i, (_g, lowest, _h) in app.overlay.items()
+                 if lowest == rain.HEAD]
+        top, left = min(r for r, _c in cells), min(c for _r, c in cells)
+        return {(r - top, c - left) for r, c in cells}
+
+    def test_font_digits_are_complete_and_all_different(self):
+        self.assertEqual(set(rain.CLOCK_FONT), set("0123456789:"))
+        self.assertEqual(len(set(rain.CLOCK_FONT.values())), 11)
+        for ch, glyph in rain.CLOCK_FONT.items():
+            self.assertEqual([len(row) for row in glyph], [1 if ch == ":" else 3] * 5)
+
+    def test_c_toggles_the_clock(self):
+        app = make_app(80, 24)
+        with clock_at("08:38"):
+            self.assertTrue(app.handle_key("c"))
+            self.assertTrue(app.clock)
+            self.assertTrue(app.overlay)
+            app.handle_key("C")
+        self.assertFalse(app.clock)
+        self.assertEqual(app.overlay, {})
+
+    def test_digits_have_the_shape_of_the_font_and_follow_the_time(self):
+        app = make_app(80, 24)
+        for text in ("20:45", "13:07", "19:36", "18:00"):
+            with clock_at(text):
+                app.clock = True
+                app.update(0.0)
+            expected = set()
+            for y in range(5):
+                line = " ".join(rain.CLOCK_FONT[ch][y] for ch in text)
+                expected |= {(y, 2 * x + k) for x, px in enumerate(line)
+                             if px == "#" for k in (0, 1)}
+            left = min(c for _r, c in expected)
+            self.assertEqual(self._pixels(app), {(r, c - left) for r, c in expected}, text)
+
+    def test_larger_on_large_and_plain_text_on_small_terminals(self):
+        heights = []
+        for size in ((80, 24), (200, 60)):
+            app = make_app(*size)
+            with clock_at("08:38"):
+                app.handle_key("c")
+            heights.append(1 + max(r for r, _c in self._pixels(app)))
+        self.assertEqual(heights[0], 5)
+        self.assertGreater(heights[1], 5)
+        for size in ((15, 24), (40, 5)):
+            app = make_app(*size)
+            with clock_at("08:38"):
+                app.handle_key("c")
+            self.assertIn("08:38", "\n".join(screen_rows(app)))
+
+    @unittest.expectedFailure
+    def test_digits_have_no_holes(self):
+        """BUG (#13): digit pixels use any character of the wall, also its
+        spaces, so parts of a digit are missing and it can look like another."""
+        app = make_app(80, 24)
+        with clock_at("08:38"):
+            app.handle_key("c")
+            vt = VirtualTerminal(80, 24)
+            for _ in range(20):
+                app.update(0.05)
+                vt.feed(app.draw())
+                pixels = [divmod(i, 80) for i, (_g, lowest, _h) in app.overlay.items()
+                          if lowest == rain.HEAD]
+                self.assertGreater(len(pixels), 0)
+                blank = [rc for rc in pixels if vt.cells[rc][0] == " "]
+                self.assertEqual(blank, [])
+
+
+class TestNewOptions(unittest.TestCase):
+
+    harness = TestMainCli.harness
+    _main = TestMainCli._main
+
+    def test_everything_is_off_by_default(self):
+        app = self._main([])[1][0]
+        self.assertEqual((app.message, app.cycle, app.clock, app.depth), ("", 0.0, False, False))
+
+    def test_all_options_together(self):
+        app = self._main(["--message", " WAKE  UP=1\n", "--cycle=7.5", "--clock",
+                          "--depth", "--screensaver", "--theme", "fire"])[1][0]
+        self.assertEqual((app.message, app.cycle, app.clock, app.depth, app.screensaver),
+                         ("WAKE UP=1", 7.5, True, True, True))
+        self.assertEqual(rain.THEMES[app.theme_idx]["id"], "fire")
+        self.assertTrue(any(d.layer < 1.0 for column in app.drops for d in column))
+
+    def test_bad_values_are_rejected(self):
+        for args in (["--message", " "], ["--message="], ["--message", "\u65e5\u672c"],
+                     ["--message"], ["--cycle", "4.9"], ["--cycle", "nan"],
+                     ["--cycle", "inf"], ["--cycle", "soon"], ["--cycle"],
+                     ["--clock=1"], ["--depth="]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self._main(args)
+
+    def test_incremental_drawing_matches_a_full_repaint(self):
+        for seed in range(4):
+            rng = random.Random(seed)
+            app = make_app(50, 16, seed=seed)
+            app.message, app.cycle = "WAKE UP NEO", 5.0
+            vt = VirtualTerminal(50, 16)
+            with clock_at("08:38"):
+                for _ in range(90):
+                    if rng.random() < 0.3:
+                        app.handle_key(rng.choice(["c", "d", "r", "m", "RIGHT", "DOWN"]))
+                    app.update(0.12)
+                    vt.feed(app.draw())
+                app.invalidate()
+                full = VirtualTerminal(50, 16)
+                full.feed(app.draw())
+            self.assertEqual(vt.cells, full.cells, f"seed={seed}")
+
+
+class TestLinuxConsoleKeys(unittest.TestCase):
+
+    @unittest.expectedFailure
+    def test_function_keys_do_not_leak_letters(self):
+        """BUG (#15): the Linux console sends ESC [ [ A..E for F1..F5; the
+        letter is read as a key, so F3 toggles the clock and F4 the depth."""
+        for letter in b"ABCDE":
+            data = b"\x1b[[" + bytes([letter])
+            self.assertEqual(rain._parse_posix_keys(data), ([], b""), data)
 
 
 if __name__ == "__main__":
