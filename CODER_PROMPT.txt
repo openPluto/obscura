@@ -1,4 +1,4 @@
-CODER PROMPT — ROUND 1  (paste this whole file into a fresh coder session)
+CODER PROMPT — ROUND 2  (paste this whole file into a fresh coder session)
 =========================================================================
 
 You are the CODER for "OBSCURA RAIN", a Python 3 stdlib-only terminal matrix
@@ -36,7 +36,7 @@ GIT (every round, exactly this order)
   git pull
   ... do work ...
   git add -A
-  git commit -m "round 1: fix B1, B3"
+  git commit -m "round 2: fix B1"
   git push
   - Never force-push. Never rewrite history.
   - If pull/commit/push fails: stop, write Status: BLOCKED in CODER_REPORT.txt,
@@ -45,60 +45,23 @@ GIT (every round, exactly this order)
 COMMANDS
   run app:    python obfuscation_rain.py       (or: rain.cmd)
   run tests:  python -m unittest test_obfuscation_rain
-  baseline:   155 pass, 0 fail, 12 expectedFailure (= the 7 open bugs below)
+  baseline:   180 pass, 0 fail, 1 expectedFailure (= the open bug below)
   done when:  for every bug you fixed, its marker is removed and the test passes;
               full suite shows 0 failures (remaining expectedFailure = bugs you
               did not fix yet). The tester does final verification.
 
-YOUR TASK (round 1): fix these bugs in order. Each has @unittest.expectedFailure
-tests asserting the CORRECT behavior — find them by name in
-test_obfuscation_rain.py. Full summary is in BUGS.md.
+YOUR TASK (round 2): finish this bug. Its @unittest.expectedFailure test asserts
+the CORRECT behavior. B2-B7 are VERIFIED; do not rework them.
 
-[B1] Narrow menu clipping (App._menu_lines / build_menu, ~line 436)
-     W = max(24, min(58, cols-4)) ignores content. "Obfuscation Wall" needs 39
-     chars -> clipped below 43 cols; "Ghost" below 32; title below 29; footer
-     below 40. cols<=25: box (min 26) wider than screen -> right border/corners
-     missing.
-     Fix: size menu from actual content + terminal; W <= cols-2; box always
-     fits screen; compact layout / smaller label padding when tight; full
-     selected value always visible.
-     Tests: TestLayoutBugs.test_40col_terminal_shows_selected_value_in_full,
-            TestLayoutBugs.test_narrow_terminal_menu_keeps_border_corners,
-            TestLayoutBugs.test_minimum_menu_width_fits_24_col_terminal
-
-[B2] Short terminal menu clipping (build_menu, ~line 441)
-     box_h always 12. rows<=11: no bottom border; rows<=10: no footer/hints.
-     Fix: compact/omit blank lines+footer first; bottom border always visible.
-     Test: TestLayoutBugs.test_short_terminal_menu_keeps_bottom_border
-
-[B3] _pick(options, value, what) (~line 770): empty/whitespace value returns 0
-     because "".startswith("") is True ("--theme=" -> Ghost; "--speed ''" ->
-     Slow, changing the default). Fix: raise SystemExit("unknown <flag>: ...").
-     Tests: TestPick.test_empty_value_is_rejected,
-            TestPick.test_whitespace_only_value_is_rejected,
-            TestMainCli.test_empty_equals_value_is_rejected,
-            TestMainCli.test_whitespace_value_is_rejected
-
-[B4] _pick ambiguous prefix silently takes first: "c"->Cyan not Crimson,
-     "b"->Binary not Base64, "a"->Alphanumeric not ASCII. Distinct prefixes
-     (--theme mat, --speed o, ...) must keep working. Fix: on >1 prefix match
-     raise SystemExit listing the matches.
-     Test: TestPick.test_ambiguous_prefix_is_rejected
-
-[B5] read_keys() POSIX branch (~line 662): split chunks b"\x1b["+b"A" yield
-     ESC,[,A instead of UP (stray ESC quits app when menu closed); CSI with
-     params leaks chars ("\x1b[1;2A" leaks ";2A", "2" jumps menu row).
-     Fix: buffer partial ESC sequences across calls; consume full CSI up to
-     final byte; ignore unknown sequences.
-     Test: TestReadKeysPosix.test_escape_sequence_split_across_reads
-
-[B6] Terminal.__enter__ POSIX branch (~line 710): termios.tcgetattr/setraw
-     unguarded -> non-tty stdin crashes. Guard like the Windows branch and
-     continue gracefully without raw mode.
-     Test: TestTerminalPosix.test_posix_enter_without_tty_should_not_crash
-
-[B7] _grad single stop (~line 69) returns [] instead of n copies of the color.
-     Test: TestGrad.test_single_stop_still_produces_n_colors
+[B1] Footer still clipped on narrow terminals (App.build_menu / _menu_lines)
+     Values, title and borders are fixed. But build_menu sets
+     compact = W < classic_need, and classic_need only looks at the title and
+     option values. With a short wall name compact stays False, so the shorter
+     footers are never tried and the 37-char footer is cut.
+     Repro: 34 cols, wall Hex Dump, M -> footer ends "M/Esc  Q".
+     Affected: 31-39 cols, every wall except Obfuscation Wall.
+     Fix: pick the longest footer that fits W, whether or not compact is set.
+     Test: TestCompactMenu.test_footer_quit_hint_not_clipped
 
 OPTIONAL CLEANUP (no test, no bug ID): _spawn(initial=False) dead code; docs say
 "Esc quit" but Esc closes open menu; Windows GetStdHandle lacks restype/argtypes.
@@ -115,5 +78,5 @@ RULES
 
 WHEN DONE
   1. Fill in CODER_REPORT.txt (short, template is inside).
-  2. git add -A; git commit -m "round 1: fix ..."; git push
+  2. git add -A; git commit -m "round 2: fix ..."; git push
   3. Reply to the human in 3 lines: bugs fixed, bugs remaining, test summary line.

@@ -1,13 +1,25 @@
-TESTER REPORT — Round 0 (baseline)
-==================================
-Tester: overwrite this whole file at the end of every round. Keep it SHORT.
-
-Status: VERIFIED | CHANGES_REQUESTED | NEW_BUGS | DONE
-Round: 0
-Baseline: Ran 167 tests ... OK (expected failures=12)
-Bugs verified:
+TESTER REPORT — Round 1
+=======================
+Status: CHANGES_REQUESTED
+Round: 1
+Baseline: Ran 167 tests ... OK (coder commit ab90c59, before new tests)
+Bugs verified: B2, B3, B4, B5, B6, B7
 Bugs rejected (ID + reason):
-Regression tests added:
-New bugs (ID + one-line repro):
-Suite result now:
-Next action:
+  B1 - values, title and borders are fixed, but the footer is still clipped at
+  31-39 cols with every wall except Obfuscation Wall (exact range varies).
+  Repro: 34 cols, wall Hex Dump, press M -> footer ends "M/Esc  Q".
+  Cause: build_menu sets compact from the option widths only, so the shorter
+  footers in _menu_lines are never tried.
+Regression tests added: 14 (13 pass, 1 xfail)
+  TestCompactMenu (6), TestReadKeysPosix (5), TestTerminalPosix (1), TestPick (2)
+New bugs (ID + one-line repro): none (the footer issue stays under B1)
+Suite result now: Ran 181 tests ... OK (expected failures=1)
+Notes:
+  - Coder changed one assertion in test_unknown_escape_sequences_consumed_
+    without_garbage, beyond the marker-only rule. Accepted: it asserted the B5
+    leak itself, and the coder disclosed it.
+  - Known limit, not a bug: if ESC arrives alone and "[A" only in a later
+    read_keys() call, it is still read as Esc. test_lone_escape requires a lone
+    ESC to be reported at once, so this cannot be told apart without a timeout.
+  - POSIX paths were checked with fakes only, not on a real POSIX terminal.
+Next action: coder round 2, finish B1.

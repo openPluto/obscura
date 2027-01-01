@@ -1258,6 +1258,78 @@ class TestLayoutBugs(unittest.TestCase):
         self.assertLessEqual(bw, app.cols)
 
 
+class TestCompactMenu(unittest.TestCase):
+    """Round 1 regressions: menu adapts at cols 24-42 and rows 8-12."""
+
+    def _menus(self, cols_range, rows_range):
+        for cols in cols_range:
+            for rows in rows_range:
+                app = make_app(cols, rows, seed=1)
+                app.menu_open = True
+                for cs in range(len(rain.CHARSETS)):
+                    app.charset_idx = cs
+                    app.menu_row = cs % len(rain.OPTIONS)
+                    yield app, f"{cols}x{rows} charset={rain.CHARSETS[cs][0]}"
+
+    def test_box_is_complete_and_on_screen(self):
+        for app, msg in self._menus(range(24, 43), (8, 10, 12)):
+            box = app.build_menu()
+            top, left, bh, bw = app.menu_rect
+            self.assertLessEqual(top + bh, app.rows, msg)
+            self.assertLessEqual(left + bw, app.cols, msg)
+            self.assertEqual(len(box), bh * bw, msg)
+            corners = [box[(r, c)][0] for r in (top, top + bh - 1)
+                       for c in (left, left + bw - 1)]
+            self.assertEqual(corners, ["┌", "┐", "└", "┘"], msg)
+
+    def test_all_values_and_title_visible(self):
+        for app, msg in self._menus(range(24, 43), (8, 10, 12)):
+            text = "\n".join(menu_rows_as_text(app).values())
+            self.assertIn("OBSCURA", text, msg)
+            for value in app._option_values():
+                self.assertIn(value, text, msg)
+
+    def test_every_theme_value_visible_when_selected_or_not(self):
+        app = make_app(24, 8, seed=1)
+        app.menu_open = True
+        for theme in range(len(rain.THEMES)):
+            app.theme_idx = theme
+            for row in (0, 1):
+                app.menu_row = row
+                text = "\n".join(menu_rows_as_text(app).values())
+                self.assertIn(rain.THEMES[theme]["name"], text)
+
+    def test_selected_row_survives_very_short_terminal(self):
+        for row, (_key, label) in enumerate(rain.OPTIONS):
+            app = make_app(80, 4, seed=1)
+            app.menu_open = True
+            app.menu_row = row
+            text = "\n".join(menu_rows_as_text(app).values())
+            self.assertIn(f"> {label}", text)
+            self.assertIn("Q quit", text)
+
+    def test_compact_draw_matches_model(self):
+        for cols, rows in ((24, 8), (30, 9), (36, 10), (42, 12)):
+            app = make_app(cols, rows, seed=7)
+            app.menu_open = True
+            vt = VirtualTerminal(cols, rows)
+            for key in ("DOWN", "RIGHT", "UP", "RIGHT"):
+                app.handle_key(key)
+                app.update(0.05)
+                vt.feed(app.draw())
+                self.assertEqual(vt.cells, expected_screen(app), f"{cols}x{rows} {key}")
+
+    @unittest.expectedFailure
+    def test_footer_quit_hint_not_clipped(self):
+        """BUG (B1, still open): the short footers are only used when `compact`
+        is set, which depends on the option values, not on the footer width.
+        With a short wall name (e.g. Hex Dump at 34 cols) the 37-char footer is
+        clipped to '... M/Esc  Q'."""
+        for app, msg in self._menus(range(24, 43), (12,)):
+            text = "\n".join(menu_rows_as_text(app).values())
+            self.assertIn("Q quit", text, msg)
+
+
 # ===========================================================================
 # 13. Input: handle_key / cycle_option
 # ===========================================================================
@@ -1577,6 +1649,12 @@ class FakeStdin:
 class TestReadKeysPosix(unittest.TestCase):
     """Exercises the non-Windows branch of read_keys() with fakes."""
 
+    def setUp(self):
+        # partial sequences are buffered in a module global between calls
+        patcher = mock.patch.object(rain, "_POSIX_PENDING", b"")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _read(self, chunks):
         chunks = list(chunks)
         fake_select = FakeSelect(chunks)
@@ -1634,6 +1712,26 @@ class TestReadKeysPosix(unittest.TestCase):
         not reassembled.  b'\\x1b[' + b'A' yields ESC, '[', 'A' instead of UP;
         with the menu closed the stray ESC quits the program."""
         self.assertEqual(self._read([b"\x1b[", b"A"]), ["UP"])
+
+    def test_partial_sequence_buffered_across_calls(self):
+        for first, second in ((b"\x1b[", b"A"), (b"\x1bO", b"A")):
+            self.assertEqual(self._read([first]), [])
+            self.assertEqual(self._read([second]), ["UP"])
+            self.assertEqual(self._read([]), [])  # buffer is drained
+
+    def test_partial_csi_params_buffered_across_calls(self):
+        self.assertEqual(self._read([b"a\x1b[1;"]), ["a"])
+        self.assertEqual(self._read([b"2Ab"]), ["b"])
+
+    def test_sequence_split_after_esc_within_one_call(self):
+        self.assertEqual(self._read([b"\x1b", b"[A"]), ["UP"])
+
+    def test_lone_escape_is_not_held_back(self):
+        self.assertEqual(self._read([b"\x1b"]), ["ESC"])
+        self.assertEqual(self._read([b"q"]), ["q"])
+
+    def test_parameterised_csi_does_not_leak(self):
+        self.assertEqual(self._read([b"\x1b[1;2A\x1b[3~\x1b[15~m"]), ["m"])
 
 
 # ===========================================================================
@@ -1859,6 +1957,23 @@ class TestTerminalPosix(unittest.TestCase):
             t.__enter__()  # should not raise
             self.assertIsNone(t._attrs)
 
+    def test_posix_non_tty_session_leaves_terminal_modes_alone(self):
+        class NotATtyTermios(FakeTermios):
+            def tcgetattr(self, fd):
+                raise OSError("Inappropriate ioctl for device")
+        termios, tty, out = NotATtyTermios(), FakeTty(), io.StringIO()
+        with mock.patch.object(rain, "IS_WIN", False), \
+             mock.patch.object(rain, "termios", termios, create=True), \
+             mock.patch.object(rain, "tty", tty, create=True), \
+             mock.patch.object(rain.sys, "stdin", FakeStdin()), \
+             mock.patch.object(rain.sys, "stdout", out):
+            with rain.Terminal() as t:
+                self.assertIsNone(t._fd)
+        self.assertEqual(tty.calls, [])
+        self.assertEqual(termios.calls, [])
+        self.assertEqual(out.getvalue(), "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
+                                         "\x1b[0m\x1b[?25h\x1b[?1049l")
+
 
 # ===========================================================================
 # 16. CLI parsing: _pick
@@ -1940,6 +2055,26 @@ class TestPick(unittest.TestCase):
         (Base64 also matches), '--wall a' -> Alphanumeric (ASCII also matches)."""
         with self.assertRaises(SystemExit):
             rain._pick(rain.CHARSETS, "b", "--wall")
+
+    def test_ambiguous_prefix_message_lists_matches(self):
+        for table, value, flag, names in (
+                (rain.THEMES, "c", "--theme", ("cyan", "crimson", "cobalt")),
+                (rain.CHARSETS, "b", "--wall", ("binary", "base64")),
+                (rain.CHARSETS, "a", "--wall", ("alnum", "ascii"))):
+            with self.assertRaises(SystemExit) as cm:
+                rain._pick(table, value, flag)
+            msg = str(cm.exception)
+            self.assertIn(f"ambiguous {flag}", msg)
+            for name in names:
+                self.assertIn(name, msg)
+
+    def test_empty_value_message_names_the_flag(self):
+        for table, flag in ((rain.THEMES, "--theme"), (rain.CHARSETS, "--wall"),
+                            (rain.SPEEDS, "--speed"), (rain.DENSITIES, "--density")):
+            for value in ("", "  ", "\t"):
+                with self.assertRaises(SystemExit) as cm:
+                    rain._pick(table, value, flag)
+                self.assertIn(f"unknown {flag}", str(cm.exception))
 
 
 # ===========================================================================
