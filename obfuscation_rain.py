@@ -2062,6 +2062,8 @@ def read_keys(any_key=False):
                     k = _WIN_KEYS.get(code)
                     if k:
                         keys.append(k)
+                elif ch == "\xe0":
+                    keys.append(ch)        # a typed a-grave
             elif ch == "\x1b":
                 keys.append("ESC")
             else:

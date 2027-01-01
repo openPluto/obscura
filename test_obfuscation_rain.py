@@ -4045,7 +4045,6 @@ class TestEffectOptions(unittest.TestCase):
 @unittest.skipUnless(rain.IS_WIN, "Windows-only msvcrt key reader test")
 class TestTypingAGrave(unittest.TestCase):
 
-    @unittest.expectedFailure
     def test_a_grave_can_be_typed(self):
         """BUG (#29): a typed a-grave looks like the prefix of an arrow key and
         is dropped, so it is missing from a message."""
