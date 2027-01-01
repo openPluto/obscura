@@ -1725,6 +1725,10 @@ class App:
             return
         if row == top:
             if col in self.tab_cells:
+                if self.editing is not None:
+                    self._edit_key("\r")       # keep the text
+                    if self.notice:
+                        return                 # stay, to show what is wrong
                 self.show_page(self.tab_cells[col])
             return
         line = row - top - 1

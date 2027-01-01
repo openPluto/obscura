@@ -3619,7 +3619,6 @@ class TestMenuTyping(unittest.TestCase):
         app.handle_key("\r")
         self.assertFalse(app.handle_key("\x03"))
 
-    @unittest.expectedFailure
     def test_clicking_a_tab_keeps_the_typed_text(self):
         """BUG (#28): clicking another option keeps the text, a tab drops it."""
         app = menu_app(2)
