@@ -1208,6 +1208,87 @@ class TestDraw(unittest.TestCase):
                 self.assertEqual(vt.cells, expected_screen(app), f"seed={seed} step={step}")
 
 
+class SgrStateTerminal(VirtualTerminal):
+    """VirtualTerminal that tracks accumulated SGR state like a real terminal.
+
+    Attributes stay active until reset, so each cell stores (glyph, bold, bg)
+    as really shown, not just the last SGR string that was sent.
+    """
+
+    def __init__(self, cols, rows):
+        super().__init__(cols, rows)
+        self.bold = False
+        self.bg = None
+
+    def _apply_sgr(self, params):
+        codes = [int(p or 0) for p in params.split(";")]
+        while codes:
+            code = codes.pop(0)
+            if code == 0:
+                self.bold, self.bg = False, None
+            elif code == 1:
+                self.bold = True
+            elif code == 22:
+                self.bold = False
+            elif code == 49:
+                self.bg = None
+            elif code in (38, 48):
+                if codes[0] != 2:
+                    raise AssertionError(f"unexpected colour mode in {params!r}")
+                if code == 48:
+                    self.bg = tuple(codes[1:4])
+                del codes[:4]
+            else:
+                raise AssertionError(f"unexpected SGR code {code} in {params!r}")
+
+    def feed(self, data):
+        pos = 0
+        for m in self.SGR_RE.finditer(data):
+            self._feed_text(data[pos:m.start()])
+            self._apply_sgr(m.group(1))
+            pos = m.end()
+        self._feed_text(data[pos:])
+
+    def _feed_text(self, data):
+        self.pen = (self.bold, self.bg)
+        super().feed(data)
+
+
+class TestSgrStateLeaks(unittest.TestCase):
+    """Colour attributes must not leak from one kind of cell into another."""
+
+    @unittest.expectedFailure
+    def test_menu_background_does_not_leak_into_rain(self):
+        """BUG: rain colours never reset the background, so after the menu is
+        painted the rain is drawn on the menu (or selected row) background."""
+        app = make_app(60, 20)
+        vt = SgrStateTerminal(60, 20)
+        vt.feed(app.draw())
+        for key in ("m", "DOWN"):
+            app.handle_key(key)
+            vt.feed(app.draw())
+        app.update(0.1)
+        vt.feed(app.draw())
+        top, left, bh, bw = app.menu_rect
+        leaked = [rc for rc, (_g, (_bold, bg)) in vt.cells.items()
+                  if bg is not None and not (top <= rc[0] < top + bh
+                                             and left <= rc[1] < left + bw)]
+        self.assertEqual(len(leaked), 0, "rain cells with a menu background")
+
+    @unittest.expectedFailure
+    def test_head_bold_does_not_leak_into_trail(self):
+        """BUG: the head colour turns bold on and nothing turns it off, so all
+        rain drawn after the first head is bold too."""
+        app = make_app(20, 10)
+        app.head = bytearray(200)
+        app.head[0] = 1
+        vt = SgrStateTerminal(20, 10)
+        vt.feed(app.draw())
+        self.assertTrue(vt.cells[(0, 0)][1][0], "the head itself is bold")
+        bold = [rc for rc, (_g, (b, _bg)) in vt.cells.items() if b and rc != (0, 0)]
+        self.assertEqual(len(bold), 0, "non-head cells drawn bold")
+
+
 # ===========================================================================
 # 12. Layout bugs (narrow / short terminals)  -- expected failures
 # ===========================================================================
