@@ -1398,7 +1398,6 @@ class TestCompactMenu(unittest.TestCase):
                 vt.feed(app.draw())
                 self.assertEqual(vt.cells, expected_screen(app), f"{cols}x{rows} {key}")
 
-    @unittest.expectedFailure
     def test_footer_quit_hint_not_clipped(self):
         """BUG (B1, still open): the short footers are only used when `compact`
         is set, which depends on the option values, not on the footer width.

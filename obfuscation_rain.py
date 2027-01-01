@@ -170,6 +170,8 @@ BOX_SELECTED = 104
 BOX_LABEL = 105
 BOX_VALUE = 106
 
+SHORT_FOOTER = "  UP/DOWN  LEFT/RIGHT  M/Esc  Q quit"
+
 _WIN_KEYS = {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}
 _POSIX_KEYS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}
 
@@ -455,7 +457,7 @@ class App:
         tagged.append(("blank", fit([])))
         foot = "  UP/DOWN move   LEFT/RIGHT change   M/Esc close   Q quit"
         if len(foot) > W:
-            foot = "  UP/DOWN  LEFT/RIGHT  M/Esc  Q quit"
+            foot = SHORT_FOOTER
         if compact and len(foot) > W:
             for candidate in ("  UP/DOWN  M/Esc  Q quit", "  M/Esc  Q quit",
                               "Q quit", "Q"):
@@ -512,7 +514,8 @@ class App:
         if W < classic_need:
             W = min(classic_need, max_w)
         W = max(0, W)
-        compact = W < classic_need
+        # compact also enables the footers that are shorter than SHORT_FOOTER
+        compact = W < max(classic_need, len(SHORT_FOOTER))
         if rows >= 2:
             lines = self._menu_lines(W, compact=compact, max_lines=rows - 2)
         else:
