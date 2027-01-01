@@ -3888,7 +3888,6 @@ class TestLiveText(unittest.TestCase):
         self.assertEqual(app._alpha(), rain.CHARSETS[0][2])
         self.assertEqual(len(screen_rows(app)), 8)
 
-    @unittest.expectedFailure
     def test_edited_file_is_read_again(self):
         """BUG (#24): any file that got longer is treated as appended to."""
         for new in (b"zero\none\ntwo\n", b"something else, and longer\n"):
@@ -3901,7 +3900,6 @@ class TestLiveText(unittest.TestCase):
             self._write(b"deleted and written again, longer\n")
             self.assertEqual(self._lines(live), ["deleted and written again, longer"])
 
-    @unittest.expectedFailure
     def test_finished_line_replaces_the_unfinished_one(self):
         """BUG (#25): the first half of the line and the whole line are kept."""
         self._write(b"one\nhal")
@@ -3910,7 +3908,6 @@ class TestLiveText(unittest.TestCase):
         self._write(b"f line\n", "ab")
         self.assertEqual(self._lines(live), ["one", "half line"])
 
-    @unittest.expectedFailure
     def test_remembered_file_is_found_from_another_folder(self):
         """BUG (#26): a relative path is remembered as typed."""
         self._write(b"hello\n")
@@ -3927,7 +3924,6 @@ class TestLiveText(unittest.TestCase):
         source = rain.load_effects(rain.effects_file(settings))["source"]
         self.assertTrue(os.path.isfile(source), source)
 
-    @unittest.expectedFailure
     def test_text_is_readable_when_the_rain_moves_left(self):
         """BUG (#27): the first letter is drawn first, which mirrors the line."""
         self._write(b"HELLO\n")
