@@ -12,6 +12,8 @@ Keys:
     LEFT/RIGHT change the value        (menu open; Enter / Space also cycles)
     R          shuffle: random theme and letter wall
     P          pause / resume the rain
+    C          show / hide a clock made of rain
+    D          depth: dimmer, slower rain in the background
     Q or Esc   quit
 
 Settings changed while it runs are remembered for the next start.
@@ -26,9 +28,12 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
+import textwrap
 import time
+import unicodedata
 
 IS_WIN = os.name == "nt"
 
@@ -45,6 +50,9 @@ else:
 FPS = 30
 SAVE_DELAY = 0.5     # seconds between the last change and saving the settings
 SAVE_RETRY = 2.0     # seconds until a failed save is tried again
+FADE_TIME = 2.0      # seconds an automatic theme change takes
+MIN_CYCLE = 5.0      # shortest allowed time between automatic theme changes
+MAX_NAME = 16        # longest name of a custom theme or wall (fits the menu)
 LEVELS = 16          # brightness buckets between background glow and bright trail
 HEAD = LEVELS        # style id for the leading character of a falling drop
 
@@ -189,6 +197,124 @@ SHORT_FOOTER = "  UP/DOWN  LEFT/RIGHT  M/Esc  Q quit"
 _WIN_KEYS = {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}
 _POSIX_KEYS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}
 
+# Hidden message: seconds hidden, appearing, readable, dissolving
+MSG_HIDDEN, MSG_IN, MSG_HOLD, MSG_OUT = 5.0, 3.0, 5.0, 3.0
+
+# Depth: (brightness and speed factor, share of the columns) per layer
+DEPTH_LAYERS = [(1.0, 0.5), (0.7, 0.6), (0.45, 0.9)]
+
+# 3x5 clock font, one string per row
+CLOCK_FONT = {
+    "0": ("###", "# #", "# #", "# #", "###"),
+    "1": (" # ", "## ", " # ", " # ", "###"),
+    "2": ("###", "  #", "###", "#  ", "###"),
+    "3": ("###", "  #", "###", "  #", "###"),
+    "4": ("# #", "# #", "###", "  #", "  #"),
+    "5": ("###", "#  ", "###", "  #", "###"),
+    "6": ("###", "#  ", "###", "# #", "###"),
+    "7": ("###", "  #", "  #", "  #", "  #"),
+    "8": ("###", "# #", "###", "# #", "###"),
+    "9": ("###", "# #", "###", "  #", "###"),
+    ":": (" ", "#", " ", "#", " "),
+}
+
+
+def _mix(a, b, t):
+    return tuple(int(round(a[k] + (b[k] - a[k]) * t)) for k in range(3))
+
+
+def _bad_char(text):
+    """Return the first character that doesn't take exactly one cell, or None."""
+    for ch in text:
+        if (not ch.isprintable() or unicodedata.east_asian_width(ch) in "WF"
+                or unicodedata.category(ch) in ("Mn", "Me")):
+            return ch
+    return None
+
+
+# --------------------------------------------------------------------------
+# Custom themes and walls: custom.json next to the settings file
+# --------------------------------------------------------------------------
+BUILTIN_THEMES = len(THEMES)
+BUILTIN_CHARSETS = len(CHARSETS)
+
+
+def _custom_name(entry, kind, table):
+    name = entry.get("name") if isinstance(entry, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"every {kind} needs a name")
+    name = name.strip()
+    if len(name) > MAX_NAME or _bad_char(name) is not None:
+        raise ValueError(f"{kind} {name!r}: use at most {MAX_NAME} normal-width characters")
+    for opt in table:
+        taken = (opt["id"], opt["name"]) if isinstance(opt, dict) else opt[:2]
+        if name.lower() in (t.lower() for t in taken):
+            raise ValueError(f"{kind} {name!r}: this name is already used")
+    return name
+
+
+def _custom_color(value, where):
+    if not isinstance(value, str) or not re.fullmatch("#?[0-9a-fA-F]{6}", value):
+        raise ValueError(f"{where}: {value!r} is not a color like \"#00ff80\"")
+    value = value.lstrip("#")
+    return tuple(int(value[k:k + 2], 16) for k in (0, 2, 4))
+
+
+def load_custom(path):
+    """Add the themes and walls in the file to the tables.
+
+    Replaces those added by an earlier call. A missing file is fine; raise
+    ValueError if it can't be used, leaving only the built-in options.
+    """
+    del THEMES[BUILTIN_THEMES:]
+    del CHARSETS[BUILTIN_CHARSETS:]
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise ValueError(f"can't read it ({e.strerror})") from None
+    except RecursionError:
+        raise ValueError("too deeply nested") from None
+    if not isinstance(data, dict):
+        raise ValueError('expected {"themes": [...], "walls": [...]}')
+    themes = data.get("themes", [])
+    walls = data.get("walls", [])
+    if not isinstance(themes, list) or not isinstance(walls, list):
+        raise ValueError('"themes" and "walls" must be lists')
+    new_themes = []
+    new_walls = []
+    for entry in themes:
+        name = _custom_name(entry, "theme", THEMES + new_themes)
+        colors = entry.get("colors")
+        if not isinstance(colors, list) or not colors:
+            raise ValueError(f"theme {name!r}: \"colors\" must list colors from dark to bright")
+        rgb = [_custom_color(c, f"theme {name!r}") for c in colors]
+        last = max(1, len(rgb) - 1)
+        head = entry.get("head")
+        new_themes.append({
+            "id": name.lower(), "name": name,
+            "grad": _grad([(i / last, c) for i, c in enumerate(rgb)]),
+            "head": (_mix(rgb[-1], (255, 255, 255), 0.75) if head is None
+                     else _custom_color(head, f"theme {name!r}")),
+            "accent": rgb[-1], "bg": _mix((0, 0, 0), rgb[0], 0.25),
+        })
+    for entry in walls:
+        name = _custom_name(entry, "wall", CHARSETS + new_walls)
+        chars = entry.get("chars")
+        if not isinstance(chars, str) or not chars.strip():
+            raise ValueError(f"wall {name!r}: \"chars\" must be the characters to use")
+        bad = _bad_char(chars)
+        if bad is not None:
+            raise ValueError(f"wall {name!r}: {bad!r} doesn't have normal width")
+        new_walls.append((name.lower(), name, chars))
+    THEMES.extend(new_themes)
+    CHARSETS.extend(new_walls)
+
+
 # --------------------------------------------------------------------------
 # Remembered settings: a small JSON file, {"theme": "matrix", ...}
 # --------------------------------------------------------------------------
@@ -255,9 +381,10 @@ def save_settings(path, changes):
 
 
 class Drop:
-    __slots__ = ("y", "speed", "last_row")
+    __slots__ = ("y", "speed", "last_row", "layer")
 
-    def __init__(self, y, speed):
+    def __init__(self, y, speed, layer=1.0):
+        self.layer = layer        # brightness; below 1.0 = further away
         self.y = y
         self.speed = speed
         self.last_row = math.floor(y)
@@ -278,6 +405,18 @@ class App:
         self.screensaver = False  # any key quits
         self.settings_file = None  # None: settings are not remembered
         self.changed = set()      # options changed by the user, not saved yet
+        self.picked = {}          # the values the user gave them
+        self.depth = False
+        self.clock = False
+        self.message = ""
+        self.msg_time = MSG_HIDDEN - 2.0    # first appears after 2 s
+        self.msg_order = []       # when each letter appears, 0..1
+        self.cycle = 0.0          # seconds between theme changes, 0 = off
+        self.cycle_time = 0.0
+        self.fade_from = None     # colors an automatic change started from
+        self.fade_time = 0.0
+        self.overlay = {}         # cell -> (glyph or "", lowest, highest style)
+        self.overlay_key = None
         self.menu_open = False
         self.menu_row = 0
         self.preview = ""
@@ -325,6 +464,7 @@ class App:
         self.init_grid()
         self.rebuild_palette()
         self.init_drops()
+        self.build_overlay()
 
     def _spawn(self, initial):
         if initial:
@@ -336,6 +476,19 @@ class App:
     def init_drops(self):
         cfg = DENSITIES[self.density_idx]
         self.drops = []
+        if self.depth:
+            rng = self.rng
+            for _ in range(self.cols):
+                col = []
+                for layer, share in DEPTH_LAYERS:
+                    if rng.random() < cfg["col_prob"] * share:
+                        for _ in range(cfg["drops"]):
+                            d = self._spawn(True)
+                            d.layer = layer
+                            d.speed *= layer
+                            col.append(d)
+                self.drops.append(col)
+            return
         for _ in range(self.cols):
             if self.rng.random() < cfg["col_prob"]:
                 self.drops.append([self._spawn(True) for _ in range(cfg["drops"])])
@@ -359,26 +512,67 @@ class App:
         self.preview = "".join(self.rng.choice(alpha) for _ in range(96))
 
     # -------------------------------------------------------------- palette
-    def rebuild_palette(self):
+    def _theme_rgb(self):
+        """Colors of the current theme: per column, LEVELS + 1 (r, g, b)."""
         th = THEMES[self.theme_idx]
+        if not th.get("rainbow"):
+            return [list(th["grad"]) + [th["head"]]] * self.cols
+        out = []
+        for c in range(self.cols):
+            hue = (c * 0.618033988749895 + 0.13) % 1.0
+            col = []
+            for i in range(LEVELS):
+                t = i / (LEVELS - 1)
+                r, g, b = colorsys.hsv_to_rgb(hue, 0.82, 0.30 + 0.70 * t)
+                col.append((int(r * 255), int(g * 255), int(b * 255)))
+            col.append((255, 255, 255))
+            out.append(col)
+        return out
+
+    def _set_rain_colors(self, columns):
+        self.rgb = columns
         self.sgr = []
-        if th.get("rainbow"):
-            for c in range(self.cols):
-                hue = (c * 0.618033988749895 + 0.13) % 1.0
-                col = []
-                for i in range(LEVELS):
-                    t = i / (LEVELS - 1)
-                    r, g, b = colorsys.hsv_to_rgb(hue, 0.82, 0.30 + 0.70 * t)
-                    col.append(f"\x1b[38;2;{int(r * 255)};{int(g * 255)};{int(b * 255)}m")
-                col.append("\x1b[1;38;2;255;255;255m")
-                self.sgr.append(col)
-        else:
-            grad = th["grad"]
-            head = th["head"]
-            col = [f"\x1b[38;2;{r};{g};{b}m" for r, g, b in grad]
-            col.append(f"\x1b[1;38;2;{head[0]};{head[1]};{head[2]}m")
-            self.sgr = [col] * self.cols
+        last = None
+        for col in columns:
+            if col is not last:       # columns of most themes share one list
+                sgr = [f"\x1b[38;2;{r};{g};{b}m" for r, g, b in col[:LEVELS]]
+                r, g, b = col[HEAD]
+                sgr.append(f"\x1b[1;38;2;{r};{g};{b}m")
+                last = col
+            self.sgr.append(sgr)
+
+    def rebuild_palette(self):
+        self.fade_from = None
+        self._set_rain_colors(self._theme_rgb())
         self._rebuild_ui_sgr()
+
+    def _update_cycle(self, dt):
+        """Fade to a random other theme every self.cycle seconds."""
+        if self.fade_from is not None:
+            step = int(self.fade_time * 10)
+            self.fade_time += dt
+            if self.fade_time >= FADE_TIME:
+                self.rebuild_palette()
+                self.invalidate()
+            elif int(self.fade_time * 10) != step:    # 10 color steps a second
+                t = self.fade_time / FADE_TIME
+                columns = []
+                last = None
+                for old, new in zip(self.fade_from, self._theme_rgb()):
+                    if last is None or old is not last[0] or new is not last[1]:
+                        last = (old, new, [_mix(x, y, t) for x, y in zip(old, new)])
+                    columns.append(last[2])
+                self._set_rain_colors(columns)
+                self.invalidate()
+            return
+        self.cycle_time += dt
+        if self.cycle_time >= self.cycle and not self.menu_open:
+            self.cycle_time = 0.0
+            self.fade_time = 0.0
+            self.fade_from = self.rgb
+            self.theme_idx = (self.theme_idx
+                              + self.rng.randrange(1, len(THEMES))) % len(THEMES)
+            self._rebuild_ui_sgr()
 
     def _rebuild_ui_sgr(self):
         th = THEMES[self.theme_idx]
@@ -388,11 +582,8 @@ class App:
         grad = th.get("grad")
         label = grad[int(LEVELS * 0.72)] if grad else acc
 
-        def mix(a, b, t):
-            return tuple(int(round(a[k] + (b[k] - a[k]) * t)) for k in range(3))
-
-        dim = mix((150, 150, 150), acc, 0.25)
-        text = mix((235, 235, 235), acc, 0.10)
+        dim = _mix((150, 150, 150), acc, 0.25)
+        text = _mix((235, 235, 235), acc, 0.10)
 
         def sgr(fg, bold=False, back=None):
             b = bg if back is None else back
@@ -424,6 +615,12 @@ class App:
         head = self.head = bytearray(n)
         speed_mult = SPEEDS[self.speed_idx][2]
 
+        if self.cycle:
+            self._update_cycle(dt)
+        if self.message or self.clock:
+            self._update_message(dt)
+            self.build_overlay()
+
         # 1) background "static": chars flicker and re-roll their dim glow
         k = cfg["mutate"] * n * dt
         k_int = int(k)
@@ -448,12 +645,18 @@ class App:
                     rr = d.last_row
                     if 0 <= rr < rows:
                         i = rr * cols + c
+                        if d.layer < 1.0:
+                            # far away: no bright head, hidden by nearer trails
+                            if energy[i] < d.layer:
+                                ch[i] = rng.randrange(alpha_len)
+                                energy[i] = d.layer
+                            continue
                         ch[i] = rng.randrange(alpha_len)
                         energy[i] = 1.0
                         head[i] = 1
                 if d.y > rows + 2:
                     d.y = -rng.uniform(0.5, 6.0)
-                    d.speed = rng.uniform(6.0, 15.0)
+                    d.speed = rng.uniform(6.0, 15.0) * d.layer
                     d.last_row = math.floor(d.y)
 
         # 3) everything above its baseline cools down (trail gradient)
@@ -466,6 +669,94 @@ class App:
                 if e < b:
                     e = b
                 energy[i] = e
+
+    # ---------------------------------------------------- message and clock
+    def _update_message(self, dt):
+        if not self.message:
+            return
+        before = self.msg_time
+        self.msg_time = (before + dt) % (MSG_HIDDEN + MSG_IN + MSG_HOLD + MSG_OUT)
+        if not self.msg_order or self.msg_time < before:
+            self.msg_order = [self.rng.random() for _ in self.message]
+
+    def _message_level(self):
+        """How much of the message is there, 0..1."""
+        t = self.msg_time - MSG_HIDDEN
+        if t < MSG_IN:
+            return max(0.0, t / MSG_IN)
+        return min(1.0, max(0.0, 1.0 - (t - MSG_IN - MSG_HOLD) / MSG_OUT))
+
+    def _message_lines(self):
+        width = max(1, self.cols - 4)
+        spaced = " ".join(self.message)
+        if len(spaced) <= width:
+            return [spaced]
+        return textwrap.wrap(self.message, width)[:self.rows]
+
+    def _clock_rows(self, text, max_rows):
+        """The time as rows of "#" pixels, or as plain text if that won't fit."""
+        units = sum(len(CLOCK_FONT[ch][0]) for ch in text) + len(text) - 1
+        if max_rows < 5 or units > self.cols - 2:
+            return [text]
+        size = 1
+        while (units * 2 * (size + 1) <= self.cols * 0.7
+               and 5 * (size + 1) <= min(max_rows, self.rows * 0.5)):
+            size += 1
+        wide = 2 * size if units * 2 * size <= self.cols - 2 else 1
+        rows = []
+        for y in range(5):
+            line = " ".join(CLOCK_FONT[ch][y] for ch in text)
+            rows += ["".join(px * wide for px in line)] * size
+        return rows
+
+    def build_overlay(self):
+        """Work out which cells the message and the clock take over."""
+        text = time.strftime("%H:%M") if self.clock else ""
+        level = self._message_level() if self.message else 0.0
+        key = (text, level, self.cols, self.rows)
+        if key == self.overlay_key:
+            return
+        self.overlay_key = key
+        self.overlay = overlay = {}
+        cols = self.cols
+        rows = self.rows
+        lines = self._message_lines() if self.message else []
+        # the message keeps its place while hidden, so the clock doesn't move
+        below = len(lines) + 1 if lines else 0
+        clock = self._clock_rows(text, rows - 2 - below) if text else []
+        gap = 1 if clock and lines else 0
+        top = max(0, (rows - len(clock) - gap - len(lines)) // 2)
+
+        lit = {}        # (row, column) -> (glyph or "", dimming around it 0..1)
+        pixels = len(clock) > 1
+        for y, line in enumerate(clock):
+            left = (cols - len(line)) // 2
+            for x, px in enumerate(line):
+                if px != " ":
+                    lit[top + y, left + x] = ("" if pixels else px, 1.0)
+        if level > 0.0:
+            n = 0
+            for y, line in enumerate(lines):
+                left = (cols - len(line)) // 2
+                for x, letter in enumerate(line):
+                    if letter == " ":
+                        continue
+                    # a letter first glows as rain, then settles
+                    age = level * 1.15 - self.msg_order[n]
+                    n += 1
+                    if age >= 0.0:
+                        glyph = letter if age >= 0.15 else ""
+                        lit[top + len(clock) + gap + y, left + x] = (glyph, level)
+        for (r, c), (glyph, dim) in lit.items():
+            highest = int(HEAD - dim * (HEAD - 4))
+            for rr in range(max(0, r - 1), min(rows, r + 2)):
+                for cc in range(max(0, c - 2), min(cols, c + 3)):
+                    if (rr, cc) not in lit:
+                        old = overlay.get(rr * cols + cc)
+                        if old is None or old[2] > highest:
+                            overlay[rr * cols + cc] = ("", 0, highest)
+            if 0 <= r < rows and 0 <= c < cols:
+                overlay[r * cols + c] = (glyph, HEAD, HEAD)
 
     # ------------------------------------------------------------ menu / UI
     def _option_values(self):
@@ -658,7 +949,10 @@ class App:
         prev_ch = self.prev_ch
         prev_st = self.prev_st
         sgr = self.sgr
-        rainbow = bool(THEMES[self.theme_idx].get("rainbow"))
+        overlay = self.overlay if self.message or self.clock else None
+        # do the columns have their own colors?
+        rainbow = (bool(THEMES[self.theme_idx].get("rainbow"))
+                   or self.fade_from is not None)
         parts = []
         append = parts.append
         pen = None
@@ -692,6 +986,10 @@ class App:
                         lv = 0
                     st = lv
                 glyph = alpha[ch[i]]
+                if overlay and i in overlay:
+                    shown, lowest, highest = overlay[i]
+                    glyph = shown or glyph
+                    st = max(lowest, min(highest, st))
                 if glyph == prev_ch[i] and st == prev_st[i]:
                     continue
                 if last_r != r or last_c != c - 1:
@@ -748,6 +1046,14 @@ class App:
         if key in ("p", "P"):
             self.paused = not self.paused
             return True
+        if key in ("c", "C"):
+            self.clock = not self.clock
+            self.build_overlay()
+            return True
+        if key in ("d", "D"):
+            self.depth = not self.depth
+            self.init_drops()
+            return True
         if key == "ESC":
             if self.menu_open:
                 self.menu_open = False
@@ -773,6 +1079,7 @@ class App:
     def set_option(self, key, idx):
         if key == "theme":
             self.theme_idx = idx
+            self.cycle_time = 0.0
             self.rebuild_palette()
             self.invalidate()
         elif key == "charset":
@@ -793,6 +1100,7 @@ class App:
         idx = (self.option_index(key) + delta) % len(OPTION_TABLES[key])
         self.set_option(key, idx)
         self.changed.add(key)
+        self.picked[key] = idx
 
     def shuffle(self):
         """Switch to a random other theme and a random other letter wall."""
@@ -803,8 +1111,10 @@ class App:
     def save_changes(self):
         """Remember the options changed since the last save."""
         if self.settings_file and self.changed:
+            # not simply the current theme: --cycle may have moved on since
             if save_settings(self.settings_file,
-                             {k: self.option_index(k) for k in self.changed}):
+                             {k: self.picked.get(k, self.option_index(k))
+                              for k in self.changed}):
                 self.changed.clear()
 
     # ------------------------------------------------------------ main loop
@@ -1032,6 +1342,7 @@ USAGE = """OBSCURA RAIN - a falling wall of obfuscated characters for your termi
 
 usage:
   python obfuscation_rain.py [--theme NAME] [--wall NAME] [--speed NAME] [--density NAME]
+                             [--message TEXT] [--cycle SECONDS] [--clock] [--depth]
                              [--screensaver]
 
 options:
@@ -1039,11 +1350,22 @@ options:
   --wall NAME      Obfuscation, Hex, Binary, Base64, Alphanumeric, Katakana, ASCII, Symbols
   --speed NAME     Slow, Normal, Fast, Overdrive
   --density NAME   Light, Normal, Heavy, Wall
+  --message TEXT   words that appear out of the rain and dissolve again
+  --cycle SECONDS  fade to another theme every SECONDS seconds (5 or more)
+  --clock          show the time in large digits made of rain
+  --depth          dimmer, slower rain in the background
   --screensaver    any key quits
   -h, --help       show this help
 
 Settings changed while it runs are remembered for the next start. The options
 above apply to one run only.
+
+Your own themes and walls: put a file named custom.json next to settings.json, in
+  Windows          %APPDATA%\\obscura-rain
+  Linux, macOS     ~/.config/obscura-rain
+and list the colors from dark to bright ("head" is optional):
+  {"themes": [{"name": "Mint", "colors": ["#003322", "#66ffcc"], "head": "#ffffff"}],
+   "walls": [{"name": "Dots", "chars": ".:oO "}]}
 
 keys:
   M                open / close the customize menu
@@ -1051,6 +1373,8 @@ keys:
   LEFT / RIGHT     change the value        (menu open; Enter/Space also cycles)
   R                shuffle: random theme and letter wall
   P                pause / resume the rain
+  C                show / hide the clock
+  D                depth on / off
   Q or Esc         quit
 """
 
@@ -1090,6 +1414,26 @@ def _pick(options, value, what):
     raise SystemExit(f"unknown {what}: {value!r}")
 
 
+def _message_arg(value):
+    text = " ".join(unicodedata.normalize("NFC", value).split())
+    if not text:
+        raise SystemExit("--message needs some text")
+    bad = _bad_char(text)
+    if bad is not None:
+        raise SystemExit(f"--message: {bad!a} doesn't have normal width")
+    return text
+
+
+def _cycle_arg(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not MIN_CYCLE <= seconds < math.inf:
+        raise SystemExit(f"--cycle needs a number of seconds, {MIN_CYCLE:.0f} or more")
+    return seconds
+
+
 def main(argv=None, settings_file=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help", "/?") for a in args):
@@ -1104,6 +1448,13 @@ def main(argv=None, settings_file=None):
         cols, rows = size.columns, size.lines
     except Exception:
         cols, rows = 120, 34
+    custom = None
+    if settings_file:
+        custom = os.path.join(os.path.dirname(settings_file), "custom.json")
+    try:
+        load_custom(custom)
+    except ValueError as e:
+        raise SystemExit(f"{custom}: {e}")
     app = App(cols, rows)
     if settings_file:
         app.settings_file = settings_file
@@ -1116,23 +1467,29 @@ def main(argv=None, settings_file=None):
         val = None
         if arg.startswith("--") and "=" in arg:
             arg, val = arg.split("=", 1)
-        if arg == "--screensaver":
+        if arg in ("--screensaver", "--clock", "--depth"):
             if val is not None:
                 raise SystemExit(f"{arg} takes no value\n\n{USAGE}")
-            app.screensaver = True
+            setattr(app, arg[2:], True)
             i += 1
             continue
-        if arg not in CLI_FLAGS:
+        if arg not in CLI_FLAGS and arg not in ("--message", "--cycle"):
             raise SystemExit(f"unknown option: {arg}\n\n{USAGE}")
         if val is None:
             i += 1
             if i >= len(args):
                 raise SystemExit(f"{arg} needs a value\n\n{USAGE}")
             val = args[i]
-        field, table = CLI_FLAGS[arg]
-        idx = _pick(table, val, arg)
-        app.set_option(field, idx)
+        if arg == "--message":
+            app.message = _message_arg(val)
+        elif arg == "--cycle":
+            app.cycle = _cycle_arg(val)
+        else:
+            field, table = CLI_FLAGS[arg]
+            app.set_option(field, _pick(table, val, arg))
         i += 1
+    if app.depth:
+        app.init_drops()
 
     try:
         with Terminal():
