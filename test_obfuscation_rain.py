@@ -3790,7 +3790,6 @@ class TestTimer(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=text):
                 rain._pomodoro_arg(text)
 
-    @unittest.expectedFailure
     def test_seconds_without_minutes(self):
         """BUG (#23): "90s" is read as 9 minutes and 0 seconds."""
         for text, seconds in (("90s", 90), ("10s", 10), ("45s", 45), ("5s", 5),
