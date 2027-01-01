@@ -550,6 +550,8 @@ class App:
     def _update_cycle(self, dt):
         """Fade to a random other theme every self.cycle seconds."""
         self.cycle_time += dt     # also during a fade, which is part of the interval
+        if self.menu_open:
+            self.cycle_time = 0.0     # a full interval passes after it closes
         if self.fade_from is not None:
             step = int(self.fade_time * 10)
             self.fade_time += dt
@@ -567,7 +569,7 @@ class App:
                 self._set_rain_colors(columns)
                 self.invalidate()
             return
-        if self.cycle_time >= self.cycle and not self.menu_open:
+        if self.cycle_time >= self.cycle:
             self.cycle_time = 0.0
             self.fade_time = 0.0
             self.fade_from = self.rgb
