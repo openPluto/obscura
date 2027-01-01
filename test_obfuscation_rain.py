@@ -3614,6 +3614,18 @@ class TestMenuTyping(unittest.TestCase):
         app.handle_key(("CLICK",) + option_cell(app, 1))
         self.assertEqual(app.messages, ["HELLO"])
 
+    def test_clicking_a_tab_stays_to_report_an_unreadable_file(self):
+        app = menu_app(2)
+        app.handle_key("DOWN")
+        app.handle_key("\r")
+        type_text(app, "no/such/file")
+        column = next(c for c, page in app.tab_cells.items() if page == 3)
+        app.handle_key(("CLICK", column, app.menu_rect[0]))
+        self.assertEqual((app.menu_open, app.page, app.source), (True, 2, ""))
+        self.assertIn("Can't read that file", "\n".join(menu_rows_as_text(app).values()))
+        app.handle_key(("CLICK", column, app.menu_rect[0]))
+        self.assertEqual(app.page, 3)
+
     def test_ctrl_c_quits_while_typing(self):
         app = menu_app(2)
         app.handle_key("\r")
@@ -3884,6 +3896,16 @@ class TestLiveText(unittest.TestCase):
         advance(app, 3.0)
         columns = ["".join(column) for column in zip(*screen_rows(app))]
         self.assertTrue(any("HELLO" in column for column in columns))
+
+    def test_text_reads_from_top_to_bottom_when_the_rain_moves_up(self):
+        self._write(b"HELLO\n")
+        app = make_app(20, 12)
+        app.set_effect("source", self.path)
+        app.set_effect("direction", "up")
+        advance(app, 3.0)
+        columns = ["".join(column) for column in zip(*screen_rows(app))]
+        self.assertTrue(any("HELLO" in column for column in columns))
+        self.assertFalse(any("OLLEH" in column for column in columns))
 
     def test_empty_file_shows_the_wall_until_text_arrives(self):
         self._write(b"")
