@@ -1,0 +1,13 @@
+TESTER REPORT — Round 0 (baseline)
+==================================
+Tester: overwrite this whole file at the end of every round. Keep it SHORT.
+
+Status: VERIFIED | CHANGES_REQUESTED | NEW_BUGS | DONE
+Round: 0
+Baseline: Ran 167 tests ... OK (expected failures=12)
+Bugs verified:
+Bugs rejected (ID + reason):
+Regression tests added:
+New bugs (ID + one-line repro):
+Suite result now:
+Next action:

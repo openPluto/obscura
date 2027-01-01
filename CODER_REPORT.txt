@@ -1,0 +1,13 @@
+CODER REPORT — Round 0 (template)
+=================================
+Coder: overwrite this whole file at the end of every round. Keep it SHORT.
+Do not write anything else here.
+
+Status: DONE | PARTIAL | BLOCKED
+Round:
+Bugs fixed (markers removed, tests pass):
+Bugs not fixed (ID + one-line reason):
+Files changed:
+XFails removed (test names):
+Tests run (paste summary line, e.g. "Ran 167 tests ... OK (expected failures=5)"):
+Notes / risks / questions for human:
