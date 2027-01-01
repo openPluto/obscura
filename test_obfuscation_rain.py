@@ -1718,7 +1718,6 @@ class TestReadKeysWindows(unittest.TestCase):
         self.assertEqual(self._read(["m", "\xe0", "P", "1", "\x1b", "\xe0", "M", "q"]),
                          ["m", "DOWN", "1", "ESC", "RIGHT", "q"])
 
-    @unittest.expectedFailure
     def test_arrow_keys_when_kbhit_hides_second_half(self):
         """BUG: read_keys drops the prefix when kbhit() is false after it, so
         the code letter is read later as a plain key: RIGHT arrives as 'M' and
