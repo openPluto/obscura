@@ -3103,6 +3103,20 @@ class TestThemeCycle(unittest.TestCase):
                     advance(app, 0.6)
                     self.assertNotEqual(app.theme_idx, 0)
 
+    def test_full_interval_passes_after_a_menu_visit_during_a_fade(self):
+        app = self._app()
+        advance(app, 5.3)
+        self.assertIsNotNone(app.fade_from)
+        theme = app.theme_idx
+        app.handle_key("m")
+        advance(app, 0.5)
+        app.handle_key("m")
+        self.assertIsNotNone(app.fade_from)     # closed before the fade ended
+        advance(app, 4.7)
+        self.assertEqual(app.theme_idx, theme)
+        advance(app, 0.6)
+        self.assertNotEqual(app.theme_idx, theme)
+
     def test_picking_a_theme_ends_a_fade(self):
         app = self._app()
         advance(app, 5.5)
@@ -3241,6 +3255,16 @@ class TestDepth(unittest.TestCase):
         self.assertEqual(layers, {layer for layer, _share in rain.DEPTH_LAYERS})
         app.handle_key("D")
         self.assertEqual({d.layer for d in self._drops(app)}, {1.0})
+
+    def test_normal_rain_keeps_its_full_strength(self):
+        for density in (2, 3):      # Heavy and Wall: rain in every column
+            app = make_app(200, 10)
+            app.set_option("density", density)
+            drops = rain.DENSITIES[density]["drops"]
+            for _ in range(2):      # depth off, then on
+                normal = [sum(d.layer == 1.0 for d in column) for column in app.drops]
+                self.assertEqual(normal, [drops] * 200)
+                app.handle_key("d")
 
     def test_far_drops_are_slower_also_after_coming_round_again(self):
         app = make_app(60, 5)
