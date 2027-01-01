@@ -2820,7 +2820,6 @@ class TestSettingsFile(unittest.TestCase):
         self.assertAlmostEqual(saves[0][2], 2 + rain.SAVE_DELAY * rain.FPS, delta=1)
         self.assertEqual(app.changed, set())
 
-    @unittest.expectedFailure
     def test_unreadable_file_does_not_wipe_other_settings(self):
         """BUG (#8): save_settings treats a read error like an empty file, so
         the settings it was not asked to change are dropped."""
