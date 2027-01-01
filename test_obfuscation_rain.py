@@ -3319,7 +3319,6 @@ class TestClock(unittest.TestCase):
                 app.handle_key("c")
             self.assertIn("08:38", "\n".join(screen_rows(app)))
 
-    @unittest.expectedFailure
     def test_digits_have_no_holes(self):
         """BUG (#13): digit pixels use any character of the wall, also its
         spaces, so parts of a digit are missing and it can look like another."""

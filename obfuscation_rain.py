@@ -950,6 +950,7 @@ class App:
         prev_st = self.prev_st
         sgr = self.sgr
         overlay = self.overlay if self.message or self.clock else None
+        solid = alpha.replace(" ", "")    # spaces would leave holes in the digits
         # do the columns have their own colors?
         rainbow = (bool(THEMES[self.theme_idx].get("rainbow"))
                    or self.fade_from is not None)
@@ -988,7 +989,10 @@ class App:
                 glyph = alpha[ch[i]]
                 if overlay and i in overlay:
                     shown, lowest, highest = overlay[i]
-                    glyph = shown or glyph
+                    if shown:
+                        glyph = shown
+                    elif lowest and glyph == " ":
+                        glyph = solid[ch[i] % len(solid)]
                     st = max(lowest, min(highest, st))
                 if glyph == prev_ch[i] and st == prev_st[i]:
                     continue
