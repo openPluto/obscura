@@ -2316,7 +2316,7 @@ def _messages_arg(path):
 
 def _timer_arg(value):
     """25, 25m, 90s or 1h30m, in minutes."""
-    m = re.fullmatch(r"(?:(\d{1,6})h)?(?:(\d{1,6})m?)?(?:(\d{1,6})s)?",
+    m = re.fullmatch(r"(?:(\d{1,6})h)?(?:(\d{1,6})(?:m|$))?(?:(\d{1,6})s)?",
                      value.strip().lower(), re.ASCII)
     hours, minutes, seconds = (int(v or 0) for v in m.groups()) if m else (0, 0, 0)
     total = hours * 60 + minutes + seconds / 60
