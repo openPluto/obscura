@@ -271,7 +271,6 @@ class TestGrad(unittest.TestCase):
         self.assertEqual(g[0], (10, 20, 30))
         self.assertEqual(g[-1], (70, 80, 90))
 
-    @unittest.expectedFailure
     def test_single_stop_still_produces_n_colors(self):
         """BUG: _grad with a single stop returns [] instead of n copies of the stop color."""
         g = rain._grad([(0.5, (10, 20, 30))], n=8)
@@ -1214,7 +1213,6 @@ class TestDraw(unittest.TestCase):
 # ===========================================================================
 class TestLayoutBugs(unittest.TestCase):
 
-    @unittest.expectedFailure
     def test_40col_terminal_shows_selected_value_in_full(self):
         """BUG: on a 40-column terminal the selected value is truncated mid-word.
 
@@ -1230,7 +1228,6 @@ class TestLayoutBugs(unittest.TestCase):
         selected = rows[top + 1 + 2 + 1]
         self.assertIn("Obfuscation Wall >", selected)
 
-    @unittest.expectedFailure
     def test_narrow_terminal_menu_keeps_border_corners(self):
         """BUG: for cols <= 25 the minimum menu width (24 + borders = 26) is wider
         than the terminal, so the right border and right corners are missing."""
@@ -1241,7 +1238,6 @@ class TestLayoutBugs(unittest.TestCase):
         self.assertIn("┐", glyphs)
         self.assertIn("┘", glyphs)
 
-    @unittest.expectedFailure
     def test_short_terminal_menu_keeps_bottom_border(self):
         """BUG: on terminals shorter than 12 rows the menu is clipped and the
         bottom border (and footer/help line) disappear without any adaptation."""
@@ -1252,7 +1248,6 @@ class TestLayoutBugs(unittest.TestCase):
         self.assertIn("└", glyphs)
         self.assertIn("Q quit", "".join(g for g, _st in box.values()))
 
-    @unittest.expectedFailure
     def test_minimum_menu_width_fits_24_col_terminal(self):
         """BUG: the hard-coded minimum width 24 does not fit a 24-column terminal
         (box_w = 26 > cols).  Width should be capped at cols."""
@@ -1612,8 +1607,8 @@ class TestReadKeysPosix(unittest.TestCase):
 
     def test_unknown_escape_sequences_consumed_without_garbage(self):
         self.assertEqual(self._read([b"\x1bOPab"]), ["a", "b"])  # F1 then a b
-        # ctrl-arrow CSI 1;5A: ESC [ 1 is swallowed as an unknown 3-byte CSI, rest leaks
-        self.assertEqual(self._read([b"\x1b[1;5A"]), [";", "5", "A"])
+        # ctrl-arrow CSI 1;5A: full parameterised CSI is consumed, no leak
+        self.assertEqual(self._read([b"\x1b[1;5A"]), [])
 
     def test_multiple_reads(self):
         self.assertEqual(self._read([b"a", b"b", b"\x1b[C"]), ["a", "b", "RIGHT"])
@@ -1634,7 +1629,6 @@ class TestReadKeysPosix(unittest.TestCase):
              mock.patch.object(rain.sys, "stdin", FakeStdin()):
             self.assertEqual(rain.read_keys(), [])
 
-    @unittest.expectedFailure
     def test_escape_sequence_split_across_reads(self):
         """BUG (POSIX): an escape sequence split across two os.read() chunks is
         not reassembled.  b'\\x1b[' + b'A' yields ESC, '[', 'A' instead of UP;
@@ -1848,7 +1842,6 @@ class TestTerminalPosix(unittest.TestCase):
         self.assertEqual(termios.calls[-1], ("tcsetattr", 3, 1, ("attrs",)))
         self.assertTrue(out.getvalue().endswith("\x1b[0m\x1b[?25h\x1b[?1049l"))
 
-    @unittest.expectedFailure
     def test_posix_enter_without_tty_should_not_crash(self):
         """BUG (POSIX): unlike the Windows branch, the POSIX __enter__ does not
         guard termios calls; running with stdin redirected (not a tty) raises an
@@ -1930,20 +1923,17 @@ class TestPick(unittest.TestCase):
             rain._pick(rain.CHARSETS, "zzz", "--wall")
         self.assertIn("unknown --wall", str(cm.exception))
 
-    @unittest.expectedFailure
     def test_empty_value_is_rejected(self):
         """BUG: _pick('') matches every option via str.startswith('') and returns
         index 0 (first theme = Ghost) instead of reporting an unknown value."""
         with self.assertRaises(SystemExit):
             rain._pick(rain.THEMES, "", "--theme")
 
-    @unittest.expectedFailure
     def test_whitespace_only_value_is_rejected(self):
         """BUG: same root cause as empty value - '   '.strip() == '' selects the first option."""
         with self.assertRaises(SystemExit):
             rain._pick(rain.CHARSETS, "   ", "--wall")
 
-    @unittest.expectedFailure
     def test_ambiguous_prefix_is_rejected(self):
         """BUG: ambiguous prefixes silently resolve to the first table entry.
         '--theme c' -> Cyan Ice (Crimson also matches), '--wall b' -> Binary
@@ -2228,13 +2218,11 @@ class TestMainCli(unittest.TestCase):
         self.assertEqual((created[0].cols, created[0].rows), (120, 34))
         self.assertEqual(created[0].run.call_count, 1)
 
-    @unittest.expectedFailure
     def test_empty_equals_value_is_rejected(self):
         """BUG: '--theme=' passes an empty value which silently selects Ghost (index 0)."""
         with self.assertRaises(SystemExit):
             self._main(["--theme="])
 
-    @unittest.expectedFailure
     def test_whitespace_value_is_rejected(self):
         """BUG: '--theme \"   \"' silently selects the first theme instead of erroring."""
         with self.assertRaises(SystemExit):

@@ -68,6 +68,9 @@ CHARSETS = [
 # --------------------------------------------------------------------------
 def _grad(stops, n=LEVELS):
     """Build an n-step color gradient from [(position, (r, g, b)), ...] stops."""
+    if len(stops) == 1:
+        c = tuple(stops[0][1])
+        return [c for _ in range(n)]
     out = []
     for i in range(n):
         t = i / (n - 1)
@@ -388,7 +391,7 @@ class App:
             DENSITIES[self.density_idx]["name"],
         ]
 
-    def _menu_lines(self, W):
+    def _menu_lines(self, W, compact=False, max_lines=None):
         def fit(segs, pad_style=BOX_TEXT):
             out = []
             used = 0
@@ -403,41 +406,124 @@ class App:
                 out.append((" " * (W - used), pad_style))
             return out
 
-        lines = []
-        title = "OBSCURA RAIN // CUSTOMIZE"
-        pad = max(0, (W - len(title)) // 2)
-        lines.append(fit([(" " * pad + title, BOX_TITLE)]))
-        lines.append(fit([]))
         values = self._option_values()
+        tagged = []
+        title = "OBSCURA RAIN // CUSTOMIZE"
+        if compact and len(title) > W:
+            for candidate in ("OBSCURA RAIN", "OBSCURA"):
+                if len(candidate) <= W:
+                    title = candidate
+                    break
+        pad = max(0, (W - len(title)) // 2)
+        tagged.append(("title", fit([(" " * pad + title, BOX_TITLE)])))
+        tagged.append(("blank", fit([])))
+        lab_w = 15
+        if compact:
+            max_val = max((len(v) for v in values), default=0)
+            lab_w = min(15, max(0, W - 8 - max_val))
         for idx, (key, label) in enumerate(OPTIONS):
             value = values[idx]
             if idx == self.menu_row:
-                s = f" > {label:<15} < {value} >"
-                lines.append(fit([(s, BOX_SELECTED)], pad_style=BOX_SELECTED))
+                style = BOX_SELECTED
+                if compact:
+                    s = f" > {label:<{lab_w}} < {value} >"
+                    if len(s) > W:
+                        s = f" > {value} >"
+                    if len(s) > W:
+                        s = value
+                else:
+                    s = f" > {label:<15} < {value} >"
+                tagged.append((f"option:{idx}",
+                               fit([(s, style)], pad_style=style)))
             else:
-                lines.append(fit([
-                    (f"   {label:<15}", BOX_LABEL),
-                    (f" < {value} >", BOX_VALUE),
-                ]))
-        lines.append(fit([]))
+                if compact:
+                    head = f"   {label:<{lab_w}}"
+                    tail = f" < {value} >"
+                    if len(head) + len(tail) > W:
+                        head, tail = "   ", value
+                else:
+                    head = f"   {label:<15}"
+                    tail = f" < {value} >"
+                tagged.append((f"option:{idx}", fit([
+                    (head, BOX_LABEL),
+                    (tail, BOX_VALUE),
+                ])))
+        tagged.append(("blank", fit([])))
         pref = "  Preview: "
         sample = self.preview[: max(0, W - len(pref))]
-        lines.append(fit([(pref, BOX_DIM), (sample, BOX_VALUE)]))
-        lines.append(fit([]))
+        tagged.append(("preview", fit([(pref, BOX_DIM), (sample, BOX_VALUE)])))
+        tagged.append(("blank", fit([])))
         foot = "  UP/DOWN move   LEFT/RIGHT change   M/Esc close   Q quit"
         if len(foot) > W:
             foot = "  UP/DOWN  LEFT/RIGHT  M/Esc  Q quit"
-        lines.append(fit([(foot, BOX_DIM)]))
-        return lines
+        if compact and len(foot) > W:
+            for candidate in ("  UP/DOWN  M/Esc  Q quit", "  M/Esc  Q quit",
+                              "Q quit", "Q"):
+                if len(candidate) <= W:
+                    foot = candidate
+                    break
+        tagged.append(("footer", fit([(foot, BOX_DIM)])))
+        if max_lines is not None:
+            limit = max(0, int(max_lines))
+
+            def drop_tag(tag):
+                for i, (t, _ln) in enumerate(tagged):
+                    if t == tag:
+                        del tagged[i]
+                        return True
+                return False
+
+            while len(tagged) > limit:
+                if drop_tag("blank"):
+                    continue
+                if drop_tag("preview"):
+                    continue
+                if drop_tag("title"):
+                    continue
+                opts = [(i, t) for i, (t, _ln) in enumerate(tagged)
+                        if t.startswith("option:")]
+                rem = None
+                for i, t in reversed(opts):
+                    if int(t.split(":", 1)[1]) != self.menu_row:
+                        rem = i
+                        break
+                if rem is None and opts:
+                    rem = opts[-1][0]
+                if rem is not None:
+                    del tagged[rem]
+                    continue
+                if drop_tag("footer"):
+                    continue
+                if tagged:
+                    tagged.pop()
+                else:
+                    break
+        return [ln for _tag, ln in tagged]
 
     def build_menu(self):
         cols = self.cols
         rows = self.rows
-        W = max(24, min(58, cols - 4))
-        lines = self._menu_lines(W)
+        base_w = max(24, min(58, cols - 4))
+        max_w = max(0, cols - 2)
+        W = min(base_w, max_w)
+        values = self._option_values()
+        max_val = max((len(v) for v in values), default=0)
+        classic_need = max(len("OBSCURA RAIN // CUSTOMIZE"), 8 + 15 + max_val)
+        if W < classic_need:
+            W = min(classic_need, max_w)
+        W = max(0, W)
+        compact = W < classic_need
+        if rows >= 2:
+            lines = self._menu_lines(W, compact=compact, max_lines=rows - 2)
+        else:
+            lines = []
         inner_h = len(lines)
         box_w = W + 2
+        if box_w > cols:
+            box_w = max(1, cols)
         box_h = inner_h + 2
+        if box_h > rows:
+            box_h = max(1, rows)
         top = max(0, (rows - box_h) // 2)
         left = max(0, (cols - box_w) // 2)
         self.menu_rect = (top, left, box_h, box_w)
@@ -642,6 +728,53 @@ class App:
             if spent < budget:
                 time.sleep(budget - spent)
 
+_POSIX_PENDING = b""
+
+
+def _parse_posix_keys(buf):
+    """Parse key tokens from raw bytes; return (keys, incomplete_tail)."""
+    keys = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1b:
+            if i + 1 >= n:
+                break
+            nxt = buf[i + 1]
+            if nxt == ord("["):
+                j = i + 2
+                while j < n and not (0x40 <= buf[j] <= 0x7e):
+                    j += 1
+                if j >= n:
+                    break
+                final = buf[j]
+                params = buf[i + 2:j]
+                if not params:
+                    k = _POSIX_KEYS.get(chr(final))
+                    if k:
+                        keys.append(k)
+                i = j + 1
+            elif nxt == ord("O"):
+                if i + 2 >= n:
+                    break
+                final = buf[i + 2]
+                k = _POSIX_KEYS.get(chr(final))
+                if k:
+                    keys.append(k)
+                i += 3
+            else:
+                keys.append("ESC")
+                i += 1
+        else:
+            j = i
+            while j < n and buf[j] != 0x1b:
+                j += 1
+            keys.extend(buf[i:j].decode("utf-8", "ignore"))
+            i = j
+    return keys, buf[i:]
+
+
 def read_keys():
     """Return a list of pending key tokens: chars, or UP/DOWN/LEFT/RIGHT/ESC."""
     keys = []
@@ -659,29 +792,22 @@ def read_keys():
             else:
                 keys.append(ch)
     else:
+        global _POSIX_PENDING
+        buf = _POSIX_PENDING
         try:
             while select.select([sys.stdin], [], [], 0)[0]:
                 data = os.read(sys.stdin.fileno(), 64)
                 if not data:
                     break
-                s = data.decode("utf-8", "ignore")
-                i = 0
-                while i < len(s):
-                    ch = s[i]
-                    if ch == "\x1b":
-                        if i + 2 < len(s) and s[i + 1] in "[O":
-                            k = _POSIX_KEYS.get(s[i + 2])
-                            if k:
-                                keys.append(k)
-                            i += 3
-                        else:
-                            keys.append("ESC")
-                            i += 1
-                    else:
-                        keys.append(ch)
-                        i += 1
+                buf += data
+                parsed, buf = _parse_posix_keys(buf)
+                keys.extend(parsed)
         except Exception:
             pass
+        if buf == b"\x1b":
+            keys.append("ESC")
+            buf = b""
+        _POSIX_PENDING = buf
     return keys
 
 
@@ -707,9 +833,15 @@ class Terminal:
             except Exception:
                 self._win = None
         else:
-            self._fd = sys.stdin.fileno()
-            self._attrs = termios.tcgetattr(self._fd)
-            tty.setraw(self._fd)
+            try:
+                fd = sys.stdin.fileno()
+                attrs = termios.tcgetattr(fd)
+                tty.setraw(fd)
+                self._fd = fd
+                self._attrs = attrs
+            except Exception:
+                self._fd = None
+                self._attrs = None
         try:
             sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
             sys.stdout.flush()
@@ -769,6 +901,8 @@ CLI_FLAGS = {
 
 def _pick(options, value, what):
     v = value.strip().lower()
+    if not v:
+        raise SystemExit(f"unknown {what}: {value!r}")
 
     def ids(opt):
         if isinstance(opt, tuple):
@@ -784,8 +918,11 @@ def _pick(options, value, what):
         oid, name = ids(opt)
         if oid.startswith(v) or name.startswith(v):
             hits.append(i)
-    if hits:
+    if len(hits) == 1:
         return hits[0]
+    if len(hits) > 1:
+        names = ", ".join(ids(options[i])[0] for i in hits)
+        raise SystemExit(f"ambiguous {what}: {value!r} matches {names}")
     raise SystemExit(f"unknown {what}: {value!r}")
 
 
