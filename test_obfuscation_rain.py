@@ -3877,7 +3877,6 @@ class TestLiveText(unittest.TestCase):
             with self.assertRaises(OSError):
                 rain.LiveText(path)
 
-    @unittest.expectedFailure
     def test_finished_progress_bar_is_not_shown_twice(self):
         """BUG: an unfinished line with carriage returns counts as several
         lines, and they are not all replaced once the line is finished."""
