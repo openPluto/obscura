@@ -15,6 +15,7 @@ will report "unexpected success" and the marker can be removed.
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import math
@@ -4080,6 +4081,157 @@ class TestTypingAGrave(unittest.TestCase):
             for key in ("t", "\xe0", "\xe0M"):
                 fake.press(key)
             self.assertEqual(rain.read_keys(), ["t", "\xe0", "RIGHT"])
+
+
+# ===========================================================================
+# Key bar on the bottom row
+# ===========================================================================
+def bar_app(keys=(), cols=90, rows=24):
+    app = make_app(cols, rows)
+    app.keybar = True
+    for key in keys:
+        app.handle_key(key)
+    return app
+
+
+def bar_text(app):
+    app.invalidate()
+    return screen_rows(app)[-1].strip()
+
+
+def click_bar(app, label):
+    """Click the first letter of a label on the bar."""
+    app.invalidate()
+    column = screen_rows(app)[-1].index(label)
+    return app.handle_key(("CLICK", column, app.rows - 1))
+
+
+class TestKeyBar(unittest.TestCase):
+
+    harness = TestMainCli.harness
+
+    def _main(self, args, settings=None):
+        with self.harness() as (created, _calls, _out):
+            self.assertEqual(rain.main(list(args), settings_file=settings), 0)
+        return created[0]
+
+    def test_shows_the_keys_that_work_now(self):
+        menu = "Up/Down move  Left/Right change  Tab page  M close  K hide  Q quit"
+        for keys, text in (
+                ("", "M menu  R shuffle  P pause  C clock  D depth  G glitch  T type  K hide  Q quit"),
+                ("p", "M menu  R shuffle  P resume  C clock  D depth  G glitch  T type  K hide  Q quit"),
+                ("m", menu), ("t\t", menu), ("m\t\t\r", "Enter save  Esc cancel"),
+                ("t", "Any key ripple  Tab menu  Esc leave")):
+            self.assertEqual(bar_text(bar_app(keys)), text, repr(keys))
+
+    def test_less_important_keys_go_first_when_it_is_narrow(self):
+        for cols, text in ((60, "M menu  R shuffle  P pause  C clock  T type  K hide  Q quit"),
+                           (40, "M menu  P pause  K hide  Q quit"), (20, "M menu  Q quit"),
+                           (12, "M menu  Q q")):
+            self.assertEqual(bar_text(bar_app(cols=cols)), text, cols)
+
+    def test_keys_of_options_that_are_on_are_highlighted(self):
+        app = bar_app("dp")
+        cells = app.build_bar()
+        names = {app.bar_keys[c]: cells[23, c][1] for c in sorted(app.bar_keys, reverse=True)}
+        self.assertEqual({key for key, style in names.items() if style == rain.BOX_SELECTED},
+                         {"d", "p"})
+
+    def test_clicking_a_label_does_what_its_key_does(self):
+        app = bar_app()
+        for label in ("C clock", "D depth", "G glitch", "P pause", "T type"):
+            self.assertTrue(click_bar(app, label))
+        self.assertTrue(app.clock and app.depth and app.glitch and app.paused and app.ripples)
+        click_bar(app, "Tab menu")
+        click_bar(app, "Tab page")
+        self.assertEqual((app.menu_open, app.page), (True, 1))
+        click_bar(app, "Tab page")
+        type_text(app, "\rHi")
+        click_bar(app, "Enter save")
+        self.assertEqual(app.messages, ["Hi"])
+        type_text(app, "\rX")
+        click_bar(app, "Esc cancel")
+        self.assertEqual((app.messages, app.editing), (["Hi"], None))
+        click_bar(app, "M close")
+        click_bar(app, "Esc leave")
+        self.assertFalse(app.menu_open or app.ripples)
+        self.assertFalse(click_bar(app, "Q quit"))
+
+    def test_clicking_beside_the_labels_does_nothing(self):
+        app = bar_app()
+        app.build_bar()
+        for column in set(range(90)) - set(app.bar_keys):
+            self.assertTrue(app.handle_key(("CLICK", column, 23)))
+        self.assertEqual((app.menu_open, app.paused, app.changed, app.effects_changed),
+                         (False, False, set(), set()))
+
+    def test_hidden_bar_shows_rain_and_takes_no_clicks(self):
+        for app in (bar_app("k"), bar_app(rows=4), bar_app()):
+            app.screensaver = app.rows == 24 and app.keybar
+            self.assertEqual(app.build_bar(), {})
+            self.assertEqual(app.bar_keys, {})
+            vt = VirtualTerminal(app.cols, app.rows)
+            vt.feed(app.draw())
+            self.assertEqual(vt.cells, expected_screen(app))
+        app = bar_app()
+        click_bar(app, "K hide")
+        app.handle_key(("CLICK", 1, 23))       # where "M menu" was
+        self.assertFalse(app.menu_open)
+
+    def test_menu_goes_before_the_bar(self):
+        for rows in range(5, 24):
+            app = bar_app("m", rows=rows)
+            app.build_menu()
+            bottom = app.menu_rect[0] + app.menu_rect[2]
+            self.assertEqual(bool(app.build_bar()), bottom < rows, rows)
+
+    def test_screen_is_right_after_switching_and_resizing(self):
+        app = bar_app(cols=50, rows=18)
+        vt = VirtualTerminal(50, 18)
+        vt.feed(app.draw())
+        for key in ("k", "k", "m", "k", "k", "m", "t", "ESC", "g", "p", "p"):
+            app.handle_key(key)
+            app.update(0.05)
+            vt.feed(app.draw())
+            again = copy.copy(app)
+            again.invalidate()
+            full = VirtualTerminal(50, 18)
+            full.feed(again.draw())
+            self.assertEqual(vt.cells, full.cells, key)
+        app.resize(20, 6)
+        self.assertEqual(bar_text(app), "M menu  Q quit")
+
+    def test_hiding_is_remembered_but_no_keys_is_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = os.path.join(folder, "settings.json")
+            app = self._main([], settings)
+            self.assertTrue(app.keybar)
+            self.assertFalse(self._main(["--no-keys"], settings).keybar)
+            self.assertTrue(self._main([], settings).keybar)
+            app.handle_key("K")
+            app.save_changes()
+            self.assertFalse(self._main([], settings).keybar)
+        with self.assertRaises(SystemExit):
+            self._main(["--no-keys=1"])
+
+    def test_option_on_the_effects_page(self):
+        app = bar_app("m\t7")
+        self.assertIn("Key bar", "\n".join(menu_rows_as_text(app).values()))
+        app.handle_key("\r")
+        self.assertFalse(app.keybar)
+
+    def test_bar_does_not_cover_the_message(self):
+        """BUG: if the timer and the message need every row, the message is
+        under the bar."""
+        for keybar in (False, True):
+            app = bar_app(cols=40, rows=5)
+            app.keybar = keybar
+            app.timer = "countdown"
+            app.start_timer()
+            app.set_messages(["HELLO"])
+            advance(app, 8.0)
+            # rain shows between the letters
+            self.assertRegex("\n".join(screen_rows(app)), "H.E.L.L.O", f"key bar: {keybar}")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ Keys:
     D          depth: dimmer, slower rain in the background
     G          glitches on / off
     T          typing mode: every key sends a ripple (Tab: menu, Esc: leave)
+    K          show / hide the bar with the keys on the bottom row
     Q or Esc   quit
 
 The menu has several pages: Tab or a mouse click switches between them.
@@ -230,7 +231,8 @@ MENU_PAGES = [
     ("Look", None),
     ("Effects", [("direction", "Direction"), ("depth", "Depth"),
                  ("glitch", "Glitches"), ("ripples", "Typing mode"),
-                 ("clock", "Clock"), ("cycle", "Change theme")]),
+                 ("clock", "Clock"), ("cycle", "Change theme"),
+                 ("keybar", "Key bar")]),
     ("Words", [("message", "Hidden message"), ("source", "Live text file")]),
     ("Timer", [("timer", "Timer"), ("minutes", "Countdown"),
                ("focus", "Focus"), ("rest", "Break"), ("restart", "Start again")]),
@@ -241,10 +243,11 @@ PAGE_HINTS = {
     "source": "  Enter: type the path of a text or log file",
     "timer": "  Pomodoro: focus and breaks. P pauses it",
     "cycle": "  Fades to another theme by itself",
+    "keybar": "  Shows the keys on the bottom row",
 }
 # Options remembered in effects.json, next to settings.json
 REMEMBERED = ("direction", "depth", "glitch", "clock", "cycle", "message",
-              "source", "minutes", "focus", "rest")
+              "source", "minutes", "focus", "rest", "keybar")
 
 # 3x5 clock font, one string per row
 CLOCK_FONT = {
@@ -454,7 +457,7 @@ def _read_effects(path):
         v = data.get(key)
         if key == "direction":
             good = v in [d[0] for d in DIRECTIONS]
-        elif key in ("depth", "glitch", "clock"):
+        elif key in ("depth", "glitch", "clock", "keybar"):
             good = isinstance(v, bool)
         elif key == "cycle":
             good = v == 0 and v is not False or number(v, MIN_CYCLE, 1e9)
@@ -612,6 +615,8 @@ class App:
         self.picked = {}          # the values the user gave them
         self.depth = False
         self.clock = False
+        self.keybar = False       # keys on the bottom row; main() turns it on
+        self.bar_keys = {}        # column on the bottom row -> key to press
         self.message = ""
         self.msg_time = MSG_HIDDEN - 2.0    # first appears after 2 s
         self.msg_order = []       # when each letter appears, 0..1
@@ -621,6 +626,7 @@ class App:
         self.fade_time = 0.0
         self.overlay = {}         # cell -> (glyph or "", lowest, highest style)
         self.overlay_key = None
+        self.overlay_end = 0      # the row below the clock and the message
         self.messages = []        # shown in turn, if there are several
         self.message_no = 0
         self.direction = "down"
@@ -1153,6 +1159,7 @@ class App:
         if label:
             gap += 2
         top = max(0, (rows - len(clock) - gap - len(lines)) // 2)
+        self.overlay_end = top + len(clock) + gap + len(lines)
 
         lit = {}        # (row, column) -> (glyph or "", dimming around it 0..1)
         pixels = len(clock) > 1
@@ -1342,6 +1349,8 @@ class App:
 
         tagged = [("title", line(f"OBSCURA RAIN // {title.upper()}".center(W), BOX_TITLE)),
                   ("blank", line("", BOX_TEXT))]
+        if len(options) > 6:
+            tagged.pop()                   # keep all pages the same height
         label_w = 15 if W >= 36 else 0
         for idx, (key, label) in enumerate(options):
             selected = idx == self.page_row
@@ -1474,6 +1483,57 @@ class App:
                     c += 1
         return cells
 
+    # ------------------------------------------------------------- key bar
+    def _bar_items(self):
+        """(key to press or None, its name, what it does, is it on, rank).
+        The items with the highest rank go first if there is no room."""
+        if self.editing is not None:
+            return [("\r", "Enter", "save", False, 0), ("ESC", "Esc", "cancel", False, 0)]
+        if self.ripples and not self.menu_open:
+            return [(None, "Any key", "ripple", False, 1), ("\t", "Tab", "menu", False, 0),
+                    ("ESC", "Esc", "leave", False, 0)]
+        if self.menu_open:
+            return [(None, "Up/Down", "move", False, 2),
+                    (None, "Left/Right", "change", False, 3),
+                    ("\t", "Tab", "page", False, 1), ("m", "M", "close", False, 0),
+                    ("k", "K", "hide", False, 4), ("q", "Q", "quit", False, 0)]
+        return [("m", "M", "menu", False, 0), ("r", "R", "shuffle", False, 3),
+                ("p", "P", "resume" if self.paused else "pause", self.paused, 2),
+                ("c", "C", "clock", self.clock, 5), ("d", "D", "depth", self.depth, 6),
+                ("g", "G", "glitch", self.glitch, 7), ("t", "T", "type", False, 4),
+                ("k", "K", "hide", False, 1), ("q", "Q", "quit", False, 0)]
+
+    def build_bar(self):
+        """Cells of the bar with the keys, like build_menu."""
+        self.bar_keys = {}
+        cols = self.cols
+        row = self.rows - 1
+        if not self.keybar or self.screensaver or self.rows < 5:
+            return {}
+        if (self.message or self.clock or self.timer_phase) and self.overlay_end > row:
+            return {}                      # so do the clock and the message
+        if self.menu_open:
+            self.build_menu()
+            if self.menu_rect[0] + self.menu_rect[2] > row:
+                return {}                  # the menu needs the bottom row
+        items = self._bar_items()
+        while (len(items) > 1 and max(item[4] for item in items)
+               and 1 + sum(len(i[1]) + len(i[2]) + 3 for i in items) - 2 > cols):
+            items.remove(max(items, key=lambda item: item[4]))
+        cells = {(row, c): (" ", BOX_DIM) for c in range(cols)}
+        c = 1
+        for press, name, what, on, _rank in items:
+            for n, glyph in enumerate(f"{name} {what}"):
+                if c < cols:
+                    style = (BOX_DIM if n >= len(name) else
+                             BOX_SELECTED if on else BOX_TITLE)
+                    cells[row, c] = (glyph, style)
+                    if press:
+                        self.bar_keys[c] = press
+                c += 1
+            c += 2
+        return cells
+
     # -------------------------------------------------------------- drawing
     def draw(self):
         cols = self.cols
@@ -1507,9 +1567,13 @@ class App:
             bl_end = bl + bw
         else:
             bt = bl = bt_end = bl_end = -1
+        bar = self.build_bar()
+        rain_rows = rows - 1 if bar else rows
+        if bar:
+            box = {**bar, **(box or {})}
 
         # rain cells (the menu rectangle is skipped while the menu is open)
-        for r in range(rows):
+        for r in range(rain_rows):
             base_i = r * cols
             skip_row = bt <= r < bt_end
             shift = glitch.get(r, 0) if glitch else 0
@@ -1553,7 +1617,7 @@ class App:
                 last_r = r
                 last_c = c
 
-        # menu overlay on top
+        # menu and key bar on top
         if box is not None:
             ui = self.ui_sgr
             for (r, c), (glyph, st) in sorted(box.items()):
@@ -1579,6 +1643,10 @@ class App:
         if self.screensaver or key in ("\x03", "\x04"):
             return False
         if isinstance(key, tuple):
+            if key[0] == "CLICK" and key[2] == self.rows - 1:
+                self.build_bar()
+                if key[1] in self.bar_keys:
+                    return self.handle_key(self.bar_keys[key[1]])
             self.handle_mouse(key)
             return True
         if self.editing is not None:
@@ -1615,6 +1683,9 @@ class App:
             return True
         if key in ("g", "G"):
             self.set_effect("glitch", not self.glitch)
+            return True
+        if key in ("k", "K"):
+            self.set_effect("keybar", not self.keybar)
             return True
         if key in ("t", "T"):
             self.ripples = not self.ripples
@@ -1659,7 +1730,7 @@ class App:
         elif key in ("LEFT", "RIGHT", "\r", "\n", " "):
             self.change_effect(options[self.page_row][0], -1 if key == "LEFT" else 1,
                                enter=key in ("\r", "\n", " "))
-        elif key in "123456" and int(key) <= len(options):
+        elif key in "1234567" and int(key) <= len(options):
             self.page_row = int(key) - 1
             self.notice = ""
 
@@ -1677,7 +1748,7 @@ class App:
                 self.start_timer()
         elif key == "ripples":
             self.ripples = not self.ripples
-        elif key in ("depth", "glitch", "clock"):
+        elif key in ("depth", "glitch", "clock", "keybar"):
             self.set_effect(key, not getattr(self, key))
         elif key in ("direction", "timer"):
             ids = [o[0] for o in (DIRECTIONS if key == "direction" else TIMERS)]
@@ -2199,7 +2270,7 @@ usage:
                              [--direction NAME] [--message TEXT]... [--messages FILE]
                              [--source FILE] [--timer TIME | --pomodoro FOCUS/BREAK]
                              [--cycle SECONDS] [--clock] [--depth] [--glitch]
-                             [--ripples] [--screensaver]
+                             [--ripples] [--no-keys] [--screensaver]
 
 options:
   --theme NAME     Ghost, Matrix, Amber, Cyan, Crimson, Violet, Fire, Rainbow, Cobalt
@@ -2219,7 +2290,8 @@ options:
   --cycle SECONDS  fade to another theme every SECONDS seconds (5 or more)
   --clock          show the time in large digits made of rain
   --depth          dimmer, slower rain in the background
-  --screensaver    any key quits
+  --no-keys        hide the bar with the keys on the bottom row
+  --screensaver    any key quits; the bar is hidden too
   -h, --help       show this help
 
 Settings changed while it runs are remembered for the next start. The options
@@ -2244,6 +2316,7 @@ keys and mouse:
   D                depth on / off
   G                glitches on / off
   T                typing mode on / off (in it, Tab opens the menu, Esc leaves)
+  K                show / hide the bar with the keys; its keys can be clicked
   Q or Esc         quit
 """
 
@@ -2359,6 +2432,7 @@ def main(argv=None, settings_file=None, mouse=False):
     except ValueError as e:
         raise SystemExit(f"{custom}: {e}")
     app = App(cols, rows)
+    app.keybar = True
     if settings_file:
         app.settings_file = settings_file
         for key, idx in load_settings(settings_file).items():
@@ -2376,10 +2450,14 @@ def main(argv=None, settings_file=None, mouse=False):
         val = None
         if arg.startswith("--") and "=" in arg:
             arg, val = arg.split("=", 1)
-        if arg in ("--screensaver", "--clock", "--depth", "--glitch", "--ripples"):
+        if arg in ("--screensaver", "--clock", "--depth", "--glitch", "--ripples",
+                   "--no-keys"):
             if val is not None:
                 raise SystemExit(f"{arg} takes no value\n\n{USAGE}")
-            setattr(app, arg[2:], True)
+            if arg == "--no-keys":
+                app.keybar = False
+            else:
+                setattr(app, arg[2:], True)
             i += 1
             continue
         if arg not in CLI_FLAGS and arg not in TEXT_FLAGS:
