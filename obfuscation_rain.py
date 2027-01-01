@@ -779,6 +779,23 @@ def _parse_posix_keys(buf):
     return keys, buf[i:]
 
 
+def _win_second_half_pending():
+    """True if getwch() still holds the code letter of a special key.
+
+    kbhit() does not report it.  It sits in the one-character pushback buffer,
+    so ungetwch() fails while it is there.  A typed "\u00e0" looks like a prefix
+    but has no second half; calling getwch() for it would block the animation.
+    """
+    try:
+        msvcrt.ungetwch(" ")
+    except OSError:
+        return True
+    except AttributeError:      # no ungetwch(): assume a special key
+        return True
+    msvcrt.getwch()             # take the probe character back
+    return False
+
+
 def read_keys():
     """Return a list of pending key tokens: chars, or UP/DOWN/LEFT/RIGHT/ESC."""
     keys = []
@@ -786,7 +803,7 @@ def read_keys():
         while msvcrt.kbhit():
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
-                if msvcrt.kbhit():
+                if _win_second_half_pending():
                     code = msvcrt.getwch()
                     k = _WIN_KEYS.get(code)
                     if k:
