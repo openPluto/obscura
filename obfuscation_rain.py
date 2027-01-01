@@ -205,12 +205,12 @@ def _option_id(opt):
     return opt["id"] if isinstance(opt, dict) else opt[0]
 
 
-def load_settings(path):
-    """Return {option: index}; a missing, broken or unknown value is skipped."""
+def _read_settings(path):
+    """Like load_settings, but raise OSError if the file exists and can't be read."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -222,9 +222,20 @@ def load_settings(path):
     return found
 
 
+def load_settings(path):
+    """Return {option: index}; a missing, broken or unknown value is skipped."""
+    try:
+        return _read_settings(path)
+    except OSError:
+        return {}
+
+
 def save_settings(path, changes):
     """Merge {option: index} into the file. Return False if that fails."""
-    merged = load_settings(path)
+    try:
+        merged = _read_settings(path)
+    except OSError:
+        return False    # saving now would drop the settings we can't see
     merged.update(changes)
     data = {k: _option_id(OPTION_TABLES[k][i]) for k, i in merged.items()}
     tmp = f"{path}.{os.getpid()}.tmp"
