@@ -3086,7 +3086,6 @@ class TestThemeCycle(unittest.TestCase):
         advance(app, 12.0)
         self.assertEqual(app.theme_idx, 0)
 
-    @unittest.expectedFailure
     def test_full_interval_passes_after_the_menu_closes(self):
         """BUG: the timer keeps running while the menu is open, so the theme
         can change as soon as the menu closes, even if it was just picked."""
