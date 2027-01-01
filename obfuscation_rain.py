@@ -44,6 +44,7 @@ else:
 # --------------------------------------------------------------------------
 FPS = 30
 SAVE_DELAY = 0.5     # seconds between the last change and saving the settings
+SAVE_RETRY = 2.0     # seconds until a failed save is tried again
 LEVELS = 16          # brightness buckets between background glow and bright trail
 HEAD = LEVELS        # style id for the leading character of a falling drop
 
@@ -833,8 +834,8 @@ class App:
             if keys and self.changed:
                 save_at = now + SAVE_DELAY
             elif save_at is not None and now >= save_at:
-                save_at = None
                 self.save_changes()
+                save_at = now + SAVE_RETRY if self.changed else None
 
             if not self.paused:
                 self.update(dt)
