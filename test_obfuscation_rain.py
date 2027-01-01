@@ -1760,7 +1760,8 @@ class TestReadKeysWindows(unittest.TestCase):
             for batch in batches:
                 for key in batch:
                     fake.press(key)
-                got.append(rain.read_keys())
+                # whether a-grave itself is reported is tested in TestTypingAGrave
+                got.append([key for key in rain.read_keys() if key != "\xe0"])
                 self.assertEqual(fake.second, "", "character left in the buffer")
         return got
 
@@ -1774,7 +1775,7 @@ class TestReadKeysWindows(unittest.TestCase):
             self.assertFalse(rain._win_second_half_pending())
             self.assertEqual(fake.second, "", "the probe must be taken back")
 
-    def test_a_grave_is_ignored_without_blocking(self):
+    def test_a_grave_does_not_block(self):
         # a typed a-grave is "\xe0" with no second half; the fake raises if
         # read_keys makes a getwch() call that would block a real console
         self.assertEqual(self._read_realistic(["\xe0"], []), [[], []])
@@ -2966,9 +2967,10 @@ class TestScreensaver(unittest.TestCase):
             return rain.read_keys(any_key=True)
 
     def test_keys_without_a_token_are_reported_on_windows(self):
-        # F5, Delete, a-grave; then a normal key, an arrow and no key at all
-        for key in ("\x00?", "\xe0S", "\xe0"):
+        # F5, Delete; then a-grave, a normal key, an arrow and no key at all
+        for key in ("\x00?", "\xe0S"):
             self.assertEqual(self._read_windows(key), ["OTHER"])
+        self.assertIn(self._read_windows("\xe0"), (["OTHER"], ["\xe0"]))
         self.assertEqual(self._read_windows("x"), ["x"])
         self.assertEqual(self._read_windows("\xe0M"), ["RIGHT"])
         self.assertEqual(self._read_windows(None), [])
@@ -3419,6 +3421,639 @@ class TestLinuxConsoleKeys(unittest.TestCase):
         for letter in b"ABCDE":
             data = b"\x1b[[" + bytes([letter])
             self.assertEqual(rain._parse_posix_keys(data), ([], b""), data)
+
+
+# ===========================================================================
+# Menu pages, mouse, typing, direction, timer, glitches, live text
+# ===========================================================================
+def menu_app(page=0, cols=80, rows=24):
+    app = make_app(cols, rows)
+    app.handle_key("m")
+    app.show_page(page)
+    app.build_menu()
+    return app
+
+
+def option_cell(app, index, glyph=None):
+    """(column, row) of an option in the open menu, or of a glyph in it."""
+    cells = app.build_menu()
+    top, left, _height, width = app.menu_rect
+    row = top + 1 + app.line_tags.index(f"option:{index}")
+    if glyph is None:
+        return left + width - 2, row
+    return next(c for c in range(left, left + width) if cells[(row, c)][0] == glyph), row
+
+
+def type_text(app, text):
+    for key in text:
+        app.handle_key(key)
+
+
+class TestMenuPages(unittest.TestCase):
+
+    def test_tab_goes_round_all_pages(self):
+        app = menu_app()
+        titles = []
+        for _ in range(5):
+            titles.append(app.page)
+            app.handle_key("\t")
+        self.assertEqual(titles, [0, 1, 2, 3, 0])
+
+    def test_every_option_is_shown_with_its_value(self):
+        for page in (1, 2, 3):
+            app = menu_app(page)
+            text = "\n".join(menu_rows_as_text(app).values())
+            for key, label in rain.MENU_PAGES[page][1]:
+                self.assertIn(label, text)
+                self.assertIn(app._effect_value(key), text)
+
+    def test_keys_select_and_change_effects(self):
+        app = menu_app(1)
+        app.handle_key("RIGHT")
+        self.assertEqual(app.direction, "up")
+        app.handle_key("LEFT")
+        app.handle_key("LEFT")
+        self.assertEqual(app.direction, "right")
+        app.handle_key("DOWN")
+        app.handle_key("\r")
+        self.assertTrue(app.depth)
+        app.handle_key("6")
+        app.handle_key("RIGHT")
+        self.assertEqual(app.cycle, 10)
+        app.handle_key("UP")
+        self.assertEqual(app.page_row, 4)
+
+    def test_pages_fit_any_terminal(self):
+        for page in (1, 2, 3):
+            for size in ((1, 1), (2, 2), (9, 4), (16, 6), (24, 8), (37, 12), (200, 50)):
+                app = menu_app(page, *size)
+                vt = VirtualTerminal(*size)
+                vt.feed(app.draw())
+                self.assertEqual(vt.cells, expected_screen(app), (page, size))
+
+
+class TestMouse(unittest.TestCase):
+
+    def test_click_on_a_tab_opens_the_page(self):
+        for cols in (80, 30):           # all names, or "< name >"
+            app = menu_app(cols=cols)
+            column = next(c for c, page in app.tab_cells.items() if page == 1)
+            app.handle_key(("CLICK", column, app.menu_rect[0]))
+            self.assertEqual(app.page, 1)
+
+    def test_click_on_an_option_changes_it_forwards_or_back(self):
+        app = menu_app()
+        app.handle_key(("CLICK",) + option_cell(app, 0))
+        self.assertEqual(app.theme_idx, 1)
+        app.handle_key(("CLICK",) + option_cell(app, 2, "<"))
+        self.assertEqual((app.menu_row, app.speed_idx), (2, 0))
+        self.assertEqual(app.changed, {"theme", "speed"})
+        app.show_page(1)
+        app.handle_key(("CLICK",) + option_cell(app, 4))
+        self.assertTrue(app.clock)
+
+    def test_clicks_elsewhere_do_nothing(self):
+        app = menu_app()
+        top, left, height, width = app.menu_rect
+        for col, row in ((0, 0), (left - 1, top + 3), (left, top), (left + 5, top + height - 1),
+                         (left + 5, top + 2), (500, 500), (-1, -1)):
+            app.handle_key(("CLICK", col, row))
+        self.assertEqual((app.page, app.changed, app.menu_open), (0, set(), True))
+        app.handle_key("m")
+        app.handle_key(("CLICK", left + 5, top + 3))
+        self.assertEqual((app.changed, app.waves), (set(), []))
+
+    def test_wheel_moves_the_selection(self):
+        app = menu_app()
+        app.handle_key(("WHEEL", 1))
+        app.handle_key(("WHEEL", 1))
+        app.handle_key(("WHEEL", -1))
+        self.assertEqual(app.menu_row, 1)
+
+    def test_posix_mouse_sequences(self):
+        for data, expected in ((b"\x1b[<0;5;3M", [("CLICK", 4, 2)]), (b"\x1b[<0;5;3m", []),
+                               (b"\x1b[<2;5;3M", []), (b"\x1b[<64;1;1M", [("WHEEL", -1)]),
+                               (b"\x1b[<65;1;1Mx", [("WHEEL", 1), "x"])):
+            self.assertEqual(rain._parse_posix_keys(data), (expected, b""))
+            for cut in range(2, len(data)):     # arriving in two parts
+                keys, tail = rain._parse_posix_keys(data[:cut])
+                more, tail = rain._parse_posix_keys(tail + data[cut:])
+                self.assertEqual((keys + more, tail), (expected, b""), (data, cut))
+
+    def test_windows_events_before_a_key(self):
+        def event(kind, x=0, y=0, buttons=0, flags=0):
+            return types.SimpleNamespace(type=kind, x=x, y=y, buttons=buttons, flags=flags)
+
+        queue = [event(1, x=0), event(2, 7, 4, 1), event(2, 7, 4, 0), event(2, 8, 4, 1, 1),
+                 event(2, buttons=0xFF880000, flags=4), event(2, buttons=0x00780000, flags=4),
+                 event(2, 7, 4, 1, 2), event(1, x=1), event(2, 1, 1, 1)]
+
+        class FakeWinMouse(rain.WinMouse):
+            def __init__(self):
+                pass
+
+            def _next(self, read):
+                if queue:
+                    self.record = queue.pop(0) if read else queue[0]
+                    return True
+                return False
+
+        keys = []
+        with mock.patch.object(rain, "msvcrt", mock.Mock(kbhit=lambda: True), create=True):
+            self.assertTrue(FakeWinMouse().key_waiting(keys))
+        self.assertEqual(keys, [("CLICK", 7, 4), ("WHEEL", 1), ("WHEEL", -1), ("CLICK", 7, 4)])
+        self.assertEqual(len(queue), 2)     # the key press is left for msvcrt
+
+
+class TestMenuTyping(unittest.TestCase):
+
+    def test_messages_are_typed_and_separated(self):
+        app = menu_app(2)
+        app.handle_key("\r")
+        type_text(app, "quit  me |  | Mx")
+        app.handle_key("\x08")
+        app.handle_key("UP")
+        app.handle_key("\t")
+        self.assertTrue(app.menu_open)
+        app.handle_key("\r")
+        self.assertEqual(app.messages, ["quit me", "M"])
+        self.assertEqual(app.message, "quit me")
+        self.assertIsNone(app.editing)
+
+    def test_escape_cancels_and_empty_text_removes_the_message(self):
+        app = menu_app(2)
+        app.set_messages(["OLD"])
+        app.handle_key("\r")
+        self.assertEqual(app.editing, "OLD")
+        type_text(app, "ER")
+        app.handle_key("ESC")
+        self.assertEqual((app.messages, app.menu_open), (["OLD"], True))
+        app.handle_key("\r")
+        type_text(app, "\x08" * 5 + "\r")
+        self.assertEqual((app.messages, app.message), ([], ""))
+
+    def test_text_length_is_limited_and_odd_characters_are_ignored(self):
+        app = menu_app(2)
+        app.handle_key("\r")
+        type_text(app, "\u65e5\x01" + "x" * 300)
+        self.assertEqual(app.editing, "x" * rain.MAX_TEXT)
+
+    def test_unreadable_file_is_reported_and_changes_nothing(self):
+        app = menu_app(2)
+        app.handle_key("DOWN")
+        app.handle_key("\r")
+        type_text(app, "no/such/file\r")
+        self.assertIsNone(app.live)
+        self.assertEqual((app.source, app.effects_changed), ("", set()))
+        self.assertIn("Can't read that file", "\n".join(menu_rows_as_text(app).values()))
+
+    def test_clicking_another_option_keeps_the_text(self):
+        app = menu_app(2)
+        app.handle_key("\r")
+        type_text(app, "HELLO")
+        app.handle_key(("CLICK",) + option_cell(app, 1))
+        self.assertEqual(app.messages, ["HELLO"])
+
+    def test_ctrl_c_quits_while_typing(self):
+        app = menu_app(2)
+        app.handle_key("\r")
+        self.assertFalse(app.handle_key("\x03"))
+
+    @unittest.expectedFailure
+    def test_clicking_a_tab_keeps_the_typed_text(self):
+        """BUG (#28): clicking another option keeps the text, a tab drops it."""
+        app = menu_app(2)
+        app.handle_key("\r")
+        type_text(app, "HELLO")
+        column = next(c for c, page in app.tab_cells.items() if page == 3)
+        app.handle_key(("CLICK", column, app.menu_rect[0]))
+        self.assertEqual(app.page, 3)
+        self.assertEqual(app.messages, ["HELLO"])
+
+
+class TestTypingMode(unittest.TestCase):
+
+    def test_every_key_makes_a_ripple_until_escape(self):
+        app = make_app(40, 12)
+        app.handle_key("t")
+        for key in ("q", "m", "p", "UP", "t"):
+            self.assertTrue(app.handle_key(key))
+        self.assertEqual(len(app.waves), 5)
+        self.assertFalse(app.menu_open or app.paused)
+        app.handle_key("\t")
+        self.assertTrue(app.menu_open)
+        app.handle_key("ESC")
+        self.assertTrue(app.ripples)
+        app.handle_key("ESC")
+        self.assertFalse(app.ripples)
+        self.assertFalse(app.handle_key("q"))
+
+    def test_ripple_spreads_from_the_click_and_ends(self):
+        app = make_app(41, 21)
+        app.drops = [[] for _ in range(41)]
+        app.ripples = True
+        app.handle_key(("CLICK", 20, 10))
+        radius = []
+        for _ in range(3):
+            app.update(0.1)
+            lit = [divmod(i, 41) for i in range(41 * 21) if app.head[i]]
+            radius.append(max(abs(r - 10) for r, _c in lit))
+            self.assertEqual({r - 10 for r, _c in lit}, {10 - r for r, _c in lit})
+        self.assertEqual(radius, sorted(set(radius)))
+        advance(app, rain.RIPPLE_LIFE)
+        self.assertEqual(app.waves, [])
+
+    def test_number_of_ripples_is_limited(self):
+        app = make_app(10, 5)
+        app.ripples = True
+        type_text(app, "x" * 100)
+        self.assertEqual(len(app.waves), rain.MAX_RIPPLES)
+
+
+class TestDirection(unittest.TestCase):
+
+    def test_heads_move_the_chosen_way(self):
+        steps = {"down": (1, 0), "up": (-1, 0), "right": (0, 1), "left": (0, -1)}
+        for name, (down, right) in steps.items():
+            app = make_app(20, 20)
+            app.set_effect("direction", name)
+            app.drops = [[] for _ in app.drops]
+            app.drops[3] = [rain.Drop(4.5, 10.0)]
+            seen = []
+            while len(seen) < 3:
+                app.update(0.05)
+                seen += [divmod(i, 20) for i in range(400) if app.head[i]]
+            for (r0, c0), (r1, c1) in zip(seen, seen[1:]):
+                self.assertEqual((r1 - r0, c1 - c0), (down, right), name)
+
+    def test_one_lane_per_row_sideways_also_after_resizing(self):
+        app = make_app(50, 12)
+        self.assertEqual(len(app.drops), 50)
+        app.set_effect("direction", "left")
+        self.assertEqual(len(app.drops), 12)
+        app.resize(30, 17)
+        self.assertEqual(len(app.drops), 17)
+        app.handle_key("d")
+        self.assertEqual(len(app.drops), 17)
+        advance(app, 3.0)
+
+
+class TestSeveralMessages(unittest.TestCase):
+
+    def test_messages_take_turns(self):
+        app = make_app(40, 10)
+        app.set_messages(["ONE", "TWO"])
+        shown = []
+        for _ in range(3):
+            advance(app, 8.0)
+            shown.append(app.message)
+            advance(app, 8.0)
+        self.assertEqual(shown, ["ONE", "TWO", "ONE"])
+
+
+class TestTimer(unittest.TestCase):
+
+    def _app(self, **values):
+        app = make_app(80, 24)
+        for key, value in values.items():
+            setattr(app, key, value)
+        app.start_timer()
+        return app
+
+    def test_countdown(self):
+        app = self._app(timer="countdown", minutes=61)
+        self.assertEqual((app._timer_text(), app._timer_label()), ("1:01:00", "TIMER"))
+        app.tick_timer(60.0)
+        app.tick_timer(59.5)
+        self.assertEqual(app._timer_text(), "59:01")
+        self.assertFalse(app.bell)
+        app.tick_timer(4000.0)
+        self.assertEqual((app._timer_text(), app._timer_label()), ("00:00", "DONE"))
+        self.assertTrue(app.bell)
+
+    def test_pomodoro_rounds(self):
+        app = self._app(timer="pomodoro", focus=25, rest=5)
+        phases = []
+        for _ in range(9):
+            phases.append((app._timer_label(), app.timer_left / 60))
+            app.tick_timer(app.timer_left)
+        self.assertEqual(phases, [
+            ("FOCUS 1/4", 25), ("BREAK", 5), ("FOCUS 2/4", 25), ("BREAK", 5),
+            ("FOCUS 3/4", 25), ("BREAK", 5), ("FOCUS 4/4", 25), ("LONG BREAK", 15),
+            ("FOCUS 1/4", 25)])
+
+    def test_long_gap_runs_through_several_phases(self):
+        app = self._app(timer="pomodoro", focus=25, rest=5)
+        app.tick_timer(31 * 60.0)
+        self.assertEqual((app._timer_label(), app.timer_left), ("FOCUS 2/4", 24 * 60.0))
+
+    def test_pause_stops_it_and_changing_minutes_starts_again(self):
+        app = self._app(timer="countdown", minutes=10)
+        app.handle_key("p")
+        app.tick_timer(60.0)
+        self.assertEqual(app.timer_left, 600.0)
+        app.handle_key("p")
+        app.tick_timer(60.0)
+        app.set_effect("focus", 30)         # not used by the countdown
+        self.assertEqual(app.timer_left, 540.0)
+        app.set_effect("minutes", 15)
+        self.assertEqual(app.timer_left, 900.0)
+        app.set_effect("timer", "off")
+        self.assertEqual(app.overlay, {})
+
+    def test_time_and_label_are_on_the_screen(self):
+        app = make_app(20, 6)
+        app.timer = "pomodoro"
+        app.start_timer()
+        screen = "\n".join(screen_rows(app))
+        self.assertIn("25:00", screen)
+        self.assertIn("FOCUS", screen)
+
+    def test_run_uses_real_time_and_rings_once(self):
+        app = make_app(20, 8)
+        app.timer, app.minutes = "countdown", 0.05      # 3 s
+        app.start_timer()
+        _app, _clock, out, _dts, _s = TestRunLoop._run(
+            self, [[]] * 6 + [["q"]], app=app, jumps=[1.0] * 6)
+        self.assertEqual(out.getvalue().count("\a"), 1)
+        self.assertEqual(app.timer_phase, "DONE")
+
+    def test_arguments(self):
+        for text, minutes in (("25", 25), ("25m", 25), ("1h30m", 90), ("1m30s", 1.5),
+                              ("24h", 1440), (" 2H ", 120)):
+            self.assertEqual(rain._timer_arg(text), minutes, text)
+        for text in ("", "0", "m", "-5", "1.5m", "24h1s", "soon"):
+            with self.assertRaises(SystemExit, msg=text):
+                rain._timer_arg(text)
+        self.assertEqual(rain._pomodoro_arg("50/10"), (50, 10))
+        for text in ("25", "0/5", "25/0", "25/5/5", "9999/5", "a/b"):
+            with self.assertRaises(SystemExit, msg=text):
+                rain._pomodoro_arg(text)
+
+    @unittest.expectedFailure
+    def test_seconds_without_minutes(self):
+        """BUG (#23): "90s" is read as 9 minutes and 0 seconds."""
+        for text, seconds in (("90s", 90), ("10s", 10), ("45s", 45), ("5s", 5),
+                              ("1h30s", 3630), ("1m30s", 90), ("25", 1500)):
+            self.assertAlmostEqual(rain._timer_arg(text) * 60, seconds, msg=text)
+
+
+class TestGlitch(unittest.TestCase):
+
+    def test_rows_shift_for_a_moment_and_come_back(self):
+        app = make_app(30, 10)
+        app.handle_key("g")
+        before = screen_rows(app)
+        app.glitch_rows = {4: 3}
+        during = screen_rows(app)
+        self.assertEqual(during[4], before[4][3:] + before[4][:3])
+        self.assertEqual(during[:4] + during[5:], before[:4] + before[5:])
+        app.handle_key("g")
+        self.assertEqual(screen_rows(app), before)
+
+    def test_happens_now_and_then(self):
+        app = make_app(30, 10)
+        app.set_effect("glitch", True)
+        states = []
+        for _ in range(400):
+            app.update(0.05)
+            states.append(bool(app.glitch_rows))
+        self.assertIn(True, states)
+        self.assertGreater(states.count(False), states.count(True))
+
+
+class TestLiveText(unittest.TestCase):
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.path = os.path.join(folder.name, "app.log")
+
+    def _write(self, data, mode="wb"):
+        with open(self.path, mode) as f:
+            f.write(data)
+
+    def _lines(self, live):
+        live.update(1.0)
+        return list(live.lines)
+
+    def test_follows_a_growing_truncated_and_deleted_file(self):
+        self._write(b"one\n\n  two  words\n")
+        live = rain.LiveText(self.path)
+        self.assertEqual(list(live.lines), ["one", "two words"])
+        self._write(b"three\n", "ab")
+        self.assertEqual(self._lines(live), ["one", "two words", "three"])
+        self.assertEqual(live.next_line(random.Random(1)), "three")     # new lines first
+        self._write(b"x\n")
+        self.assertEqual(self._lines(live), ["x"])
+        os.remove(self.path)
+        self.assertEqual(self._lines(live), ["x"])
+
+    def test_binary_and_wide_characters_become_spaces(self):
+        self._write("a\x00\x1bb\tc \u65e5d\n".encode() + b"\xff\n")
+        for line in rain.LiveText(self.path).lines:
+            self.assertIsNone(rain._bad_char(line))
+        self.assertEqual(rain.LiveText(self.path).lines[0], "a b c d")
+
+    def test_only_the_end_of_a_large_file_is_read(self):
+        self._write(b"first\n" + b"line\n" * 20000 + b"last\n")
+        live = rain.LiveText(self.path)
+        self.assertEqual(live.lines[-1], "last")
+        self.assertNotIn("first", live.lines)
+
+    def test_missing_file_and_folder_are_errors(self):
+        for path in (self.path, self.folder):
+            with self.assertRaises(OSError):
+                rain.LiveText(path)
+
+    def test_drops_spell_the_lines(self):
+        self._write(b"HELLO\n")
+        app = make_app(20, 12)
+        app.set_effect("source", self.path)
+        advance(app, 3.0)
+        columns = ["".join(column) for column in zip(*screen_rows(app))]
+        self.assertTrue(any("HELLO" in column for column in columns))
+
+    def test_empty_file_shows_the_wall_until_text_arrives(self):
+        self._write(b"")
+        app = make_app(20, 8)
+        app.set_effect("source", self.path)
+        self.assertEqual(app._alpha(), rain.CHARSETS[0][2])
+        self._write(b"zz\n")
+        advance(app, 1.2)
+        self.assertLessEqual(set("".join(screen_rows(app))), {"z", " "})
+        self._write(b"")
+        advance(app, 1.2)
+        self.assertEqual(app._alpha(), rain.CHARSETS[0][2])
+        self.assertEqual(len(screen_rows(app)), 8)
+
+    @unittest.expectedFailure
+    def test_edited_file_is_read_again(self):
+        """BUG (#24): any file that got longer is treated as appended to."""
+        for new in (b"zero\none\ntwo\n", b"something else, and longer\n"):
+            self._write(b"one\ntwo\n")
+            live = rain.LiveText(self.path)
+            self._write(new)
+            self.assertEqual(self._lines(live), new.decode().splitlines())
+            os.remove(self.path)
+            self._lines(live)
+            self._write(b"deleted and written again, longer\n")
+            self.assertEqual(self._lines(live), ["deleted and written again, longer"])
+
+    @unittest.expectedFailure
+    def test_finished_line_replaces_the_unfinished_one(self):
+        """BUG (#25): the first half of the line and the whole line are kept."""
+        self._write(b"one\nhal")
+        live = rain.LiveText(self.path)
+        self.assertEqual(list(live.lines), ["one", "hal"])
+        self._write(b"f line\n", "ab")
+        self.assertEqual(self._lines(live), ["one", "half line"])
+
+    @unittest.expectedFailure
+    def test_remembered_file_is_found_from_another_folder(self):
+        """BUG (#26): a relative path is remembered as typed."""
+        self._write(b"hello\n")
+        settings = os.path.join(self.folder, "settings.json")
+        app = make_app(20, 8)
+        app.settings_file = settings
+        start = os.getcwd()
+        try:
+            os.chdir(self.folder)
+            app.set_effect("source", "app.log")
+            app.save_changes()
+        finally:
+            os.chdir(start)
+        source = rain.load_effects(rain.effects_file(settings))["source"]
+        self.assertTrue(os.path.isfile(source), source)
+
+    @unittest.expectedFailure
+    def test_text_is_readable_when_the_rain_moves_left(self):
+        """BUG (#27): the first letter is drawn first, which mirrors the line."""
+        self._write(b"HELLO\n")
+        for direction in ("right", "left"):
+            app = make_app(30, 8)
+            app.set_effect("source", self.path)
+            app.set_effect("direction", direction)
+            advance(app, 3.0)
+            rows = screen_rows(app)
+            self.assertTrue(any("HELLO" in row for row in rows), direction)
+            self.assertFalse(any("OLLEH" in row for row in rows), direction)
+
+
+class TestEffectsFile(unittest.TestCase):
+
+    harness = TestMainCli.harness
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.settings = os.path.join(folder.name, "settings.json")
+        self.path = rain.effects_file(self.settings)
+
+    def _main(self, args=()):
+        with self.harness() as (created, _calls, _out):
+            self.assertEqual(rain.main(list(args), settings_file=self.settings), 0)
+        return created[0]
+
+    def _write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def test_changes_are_remembered_and_others_kept(self):
+        app = make_app(20, 8)
+        app.settings_file = self.settings
+        app.handle_key("d")
+        app.set_effect("message", ["A", "B"])
+        app.save_changes()
+        self.assertEqual(app.effects_changed, set())
+        app.set_effect("direction", "up")
+        app.set_effect("cycle", 30)
+        app.save_changes()
+        self.assertEqual(rain.load_effects(self.path), {
+            "depth": True, "message": ["A", "B"], "direction": "up", "cycle": 30})
+        again = self._main()
+        self.assertEqual((again.depth, again.messages, again.direction, again.cycle),
+                         (True, ["A", "B"], "up", 30))
+
+    def test_command_line_applies_to_one_run_only(self):
+        app = self._main(["--depth", "--glitch", "--direction", "left", "--message", "X",
+                          "--timer", "5m", "--cycle", "9"])
+        self.assertEqual((app.direction, app.messages, app.minutes), ("left", ["X"], 5))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_bad_values_and_files_are_skipped(self):
+        for data in (b"", b"[]", b"{", b"\xff"):
+            self._write(data)
+            self.assertEqual(rain.load_effects(self.path), {})
+        self._write(b'{"cycle": 3, "minutes": 0, "focus": true, "rest": NaN, "clock": 1,'
+                    b' "direction": ["up"], "message": "x", "source": 5, "depth": true}')
+        self.assertEqual(rain.load_effects(self.path), {"depth": True})
+
+    def test_missing_live_text_file_is_forgiven_at_the_start(self):
+        self._write(b'{"source": "no/such/file", "glitch": true}')
+        app = self._main()
+        self.assertIsNone(app.live)
+        self.assertTrue(app.glitch)
+
+    def test_read_error_while_saving_keeps_the_file(self):
+        self._write(b'{"depth": true}')
+
+        def locked(file, mode="r", *args, **kwargs):
+            if "r" in mode:
+                raise PermissionError("file is in use")
+            return open(file, mode, *args, **kwargs)
+
+        with mock.patch.object(rain, "open", locked, create=True):
+            self.assertFalse(rain.save_effects(self.path, {"glitch": True}))
+        self.assertEqual(rain.load_effects(self.path), {"depth": True})
+
+
+class TestEffectOptions(unittest.TestCase):
+
+    harness = TestMainCli.harness
+    _main = TestMainCli._main
+
+    def test_messages_from_the_command_line_and_a_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "m.txt")
+            with open(path, "wb") as f:
+                f.write(b"\xef\xbb\xbfTWO\r\n\r\n THREE  x \n")
+            app = self._main(["--message", "ONE", "--messages", path])[1][0]
+            self.assertEqual(app.messages, ["ONE", "TWO", "THREE x"])
+            with open(path, "wb") as f:
+                f.write(b"\n")
+            with self.assertRaises(SystemExit):
+                self._main(["--messages", path])
+
+    def test_modes(self):
+        app = self._main(["--pomodoro", "50/10", "--ripples", "--direction=up"])[1][0]
+        self.assertEqual((app._timer_label(), app.timer_left), ("FOCUS 1/4", 3000.0))
+        self.assertTrue(app.ripples)
+        self.assertEqual(app.direction, "up")
+        self.assertEqual(len(app.drops), 80)
+        self.assertEqual(len(self._main(["--direction", "left"])[1][0].drops), 24)
+
+    def test_bad_values_are_rejected(self):
+        for args in (["--direction", "north"], ["--source", "no/such/file"],
+                     ["--messages", "no/such/file"], ["--timer", "x"],
+                     ["--pomodoro", "x"], ["--glitch=1"], ["--ripples="]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self._main(args)
+
+
+@unittest.skipUnless(rain.IS_WIN, "Windows-only msvcrt key reader test")
+class TestTypingAGrave(unittest.TestCase):
+
+    @unittest.expectedFailure
+    def test_a_grave_can_be_typed(self):
+        """BUG (#29): a typed a-grave looks like the prefix of an arrow key and
+        is dropped, so it is missing from a message."""
+        fake = RealisticMsvcrt()
+        with mock.patch.object(rain, "msvcrt", fake, create=True):
+            for key in ("t", "\xe0", "\xe0M"):
+                fake.press(key)
+            self.assertEqual(rain.read_keys(), ["t", "\xe0", "RIGHT"])
 
 
 if __name__ == "__main__":
