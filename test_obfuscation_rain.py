@@ -959,8 +959,17 @@ class TestBuildMenu(unittest.TestCase):
         self.assertEqual(box[(top, left + bw - 1)], ("┐", rain.BOX_BORDER))
         self.assertEqual(box[(top + bh - 1, left)], ("└", rain.BOX_BORDER))
         self.assertEqual(box[(top + bh - 1, left + bw - 1)], ("┘", rain.BOX_BORDER))
+        # the page tabs are on the top border, the open page is highlighted
+        tabs = {}
+        column = left + 2
+        for name, style in ((" Look ", rain.BOX_SELECTED), (" Effects ", rain.BOX_LABEL),
+                            (" Words ", rain.BOX_LABEL), (" Timer ", rain.BOX_LABEL)):
+            for glyph in name:
+                tabs[column] = (glyph, style)
+                column += 1
+            column += 1
         for c in range(left + 1, left + bw - 1):
-            self.assertEqual(box[(top, c)], ("─", rain.BOX_BORDER))
+            self.assertEqual(box[(top, c)], tabs.get(c, ("─", rain.BOX_BORDER)))
             self.assertEqual(box[(top + bh - 1, c)], ("─", rain.BOX_BORDER))
         for r in range(top + 1, top + bh - 1):
             self.assertEqual(box[(r, left)], ("│", rain.BOX_BORDER))
