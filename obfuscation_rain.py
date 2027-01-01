@@ -626,6 +626,7 @@ class App:
         self.fade_time = 0.0
         self.overlay = {}         # cell -> (glyph or "", lowest, highest style)
         self.overlay_key = None
+        self.overlay_end = 0      # the row below the clock and the message
         self.messages = []        # shown in turn, if there are several
         self.message_no = 0
         self.direction = "down"
@@ -1158,6 +1159,7 @@ class App:
         if label:
             gap += 2
         top = max(0, (rows - len(clock) - gap - len(lines)) // 2)
+        self.overlay_end = top + len(clock) + gap + len(lines)
 
         lit = {}        # (row, column) -> (glyph or "", dimming around it 0..1)
         pixels = len(clock) > 1
@@ -1508,6 +1510,8 @@ class App:
         row = self.rows - 1
         if not self.keybar or self.screensaver or self.rows < 5:
             return {}
+        if (self.message or self.clock or self.timer_phase) and self.overlay_end > row:
+            return {}                      # so do the clock and the message
         if self.menu_open:
             self.build_menu()
             if self.menu_rect[0] + self.menu_rect[2] > row:

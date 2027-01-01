@@ -4220,7 +4220,6 @@ class TestKeyBar(unittest.TestCase):
         app.handle_key("\r")
         self.assertFalse(app.keybar)
 
-    @unittest.expectedFailure
     def test_bar_does_not_cover_the_message(self):
         """BUG: if the timer and the message need every row, the message is
         under the bar."""
