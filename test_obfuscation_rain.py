@@ -4234,5 +4234,201 @@ class TestKeyBar(unittest.TestCase):
             self.assertRegex("\n".join(screen_rows(app)), "H.E.L.L.O", f"key bar: {keybar}")
 
 
+# ===========================================================================
+# Short messages, arrow keys without the menu, undo shuffle, Esc twice
+# ===========================================================================
+def toast_app(keys=(), cols=90, rows=24):
+    app = bar_app(cols=cols, rows=rows)
+    app.toasts = True
+    for key in keys:
+        app.handle_key(key)
+    return app
+
+
+class TestToasts(unittest.TestCase):
+
+    def test_main_turns_them_on(self):
+        with TestMainCli.harness(self) as (created, _calls, _out):
+            self.assertEqual(rain.main([]), 0)
+        self.assertTrue(created[0].toasts)
+        self.assertFalse(make_app().toasts)
+
+    def test_keys_say_what_they_did(self):
+        app = toast_app()
+        for key, text in (("p", "Paused   P: resume"), ("P", "Resumed"),
+                          ("c", "Clock on"), ("C", "Clock off"),
+                          ("d", "Depth on"), ("D", "Depth off"),
+                          ("g", "Glitches on"), ("G", "Glitches off"),
+                          ("k", "Key bar hidden   K: show"), ("K", "Key bar on"),
+                          ("t", "Typing mode on   Esc: leave"), ("ESC", "Typing mode off"),
+                          ("u", "No shuffle to undo")):
+            self.assertTrue(app.handle_key(key))
+            self.assertEqual(app.toast, text, key)
+
+    def test_shown_above_the_bar_or_on_the_bottom_row(self):
+        app = toast_app("c")
+        app.clock = False
+        self.assertIn(" Clock on ", screen_rows(app)[-2])
+        app.keybar = False
+        app.invalidate()
+        self.assertIn(" Clock on ", screen_rows(app)[-1])
+
+    def test_disappears_in_time_also_while_paused(self):
+        for key, seconds in (("g", rain.TOAST_TIME), ("p", rain.TOAST_LONG)):
+            app = toast_app(key)
+            app.tick_toast(seconds - 0.1)
+            self.assertTrue(app.toast)
+            app.tick_toast(0.2)
+            self.assertEqual(app.toast, "")
+        app = toast_app(cols=40, rows=10)
+        frames = [["p"]] + [[]] * int(rain.TOAST_LONG * rain.FPS + 5) + [["q"]]
+        TestRunLoop._run(self, frames, app=app)
+        self.assertEqual((app.paused, app.toast), (True, ""))
+
+    def test_still_screen_is_not_drawn_again(self):
+        app = toast_app("p")
+        self.assertTrue(app.draw())
+        self.assertEqual(app.draw(), "")
+
+    def test_never_covers_the_menu(self):
+        for rows in range(3, 24):
+            app = toast_app("gm", cols=60, rows=rows)
+            menu = app.build_menu()
+            self.assertFalse(set(app.build_toast(app.build_bar())) & set(menu), rows)
+
+    def test_screen_is_right_at_every_size(self):
+        for cols, rows in ((1, 1), (3, 2), (20, 5), (50, 18)):
+            app = toast_app(cols=cols, rows=rows)
+            vt = VirtualTerminal(cols, rows)
+            for key in ("r", "k", "LEFT", "m", "g", "k", "m", "u", "p", "ESC", None):
+                if key:
+                    app.handle_key(key)
+                else:
+                    app.tick_toast(10.0)
+                vt.feed(app.draw())
+                again = copy.copy(app)
+                again.invalidate()
+                full = VirtualTerminal(cols, rows)
+                full.feed(again.draw())
+                self.assertEqual(vt.cells, full.cells, (cols, rows, key))
+
+
+class TestQuickKeys(unittest.TestCase):
+
+    def test_left_and_right_change_the_theme_and_wrap(self):
+        app = toast_app()
+        n = len(rain.THEMES)
+        start = app.theme_idx
+        app.handle_key("RIGHT")
+        self.assertEqual(app.theme_idx, (start + 1) % n)
+        self.assertEqual(app.toast, f"Theme: {rain.THEMES[app.theme_idx]['name']}")
+        for _ in range(n + 1):
+            app.handle_key("LEFT")
+        self.assertEqual(app.theme_idx, start)
+        self.assertEqual(app.changed, {"theme"})
+
+    def test_up_is_faster_and_the_speed_stops_at_both_ends(self):
+        app = toast_app()
+        last = len(rain.SPEEDS) - 1
+        before = app.speed_idx
+        app.handle_key("UP")
+        self.assertEqual(app.speed_idx, before + 1)
+        for key, end, note in (("UP", last, "(fastest)"), ("DOWN", 0, "(slowest)")):
+            for _ in range(last + 2):
+                app.handle_key(key)
+            self.assertEqual(app.speed_idx, end)
+            self.assertIn(note, app.toast)
+        self.assertEqual(app.changed, {"speed"})
+
+    def test_menu_and_typing_mode_keep_their_own_arrow_keys(self):
+        app = toast_app("m")
+        app.handle_key("DOWN")
+        self.assertEqual((app.menu_row, app.speed_idx), (1, 1))
+        app = toast_app("t")
+        theme = app.theme_idx
+        app.handle_key("RIGHT")
+        self.assertEqual(app.theme_idx, theme)
+
+
+class TestUndoShuffle(unittest.TestCase):
+
+    def test_steps_back_through_the_shuffles(self):
+        app = toast_app()
+        states = []
+        for _ in range(4):
+            states.append((app.theme_idx, app.charset_idx))
+            app.handle_key("r")
+        self.assertIn("U: undo", app.toast)
+        for state in reversed(states):
+            app.handle_key("u")
+            self.assertEqual((app.theme_idx, app.charset_idx), state)
+            self.assertIn("Back to", app.toast)
+        app.handle_key("U")
+        self.assertEqual((app.theme_idx, app.charset_idx), states[0])
+
+    def test_only_the_last_shuffles_are_kept(self):
+        app = toast_app("r" * (rain.MAX_UNDO + 5))
+        self.assertEqual(len(app.undo), rain.MAX_UNDO)
+
+    def test_undone_values_are_saved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = toast_app()
+            app.settings_file = os.path.join(folder, "settings.json")
+            before = (app.theme_idx, app.charset_idx)
+            app.handle_key("r")
+            app.save_changes()
+            app.handle_key("u")
+            app.save_changes()
+            saved = rain.load_settings(app.settings_file)
+        self.assertEqual((saved["theme"], saved["charset"]), before)
+
+    def test_bar_offers_it_only_when_there_is_something_to_undo(self):
+        app = toast_app(cols=120)
+        self.assertNotIn("U undo", bar_text(app))
+        app.handle_key("r")
+        click_bar(app, "U undo")
+        self.assertFalse(app.undo)
+        self.assertNotIn("U undo", bar_text(app))
+
+
+class TestEscTwice(unittest.TestCase):
+
+    def test_second_esc_quits(self):
+        app = toast_app()
+        self.assertTrue(app.handle_key("ESC"))
+        self.assertEqual(app.toast, "Press Esc again to quit")
+        self.assertFalse(app.handle_key("ESC"))
+
+    def test_question_fits_narrow_terminals(self):
+        for cols in range(17, 40):
+            app = toast_app(["ESC"], cols=cols)
+            self.assertIn(f" {app.toast} ", screen_rows(app)[-2], cols)
+
+    def test_another_key_click_or_waiting_cancels(self):
+        for key in ("x", "g", "LEFT", "m", ("CLICK", 3, 3), ("WHEEL", 1), None):
+            app = toast_app(["ESC"])
+            if key:
+                self.assertTrue(app.handle_key(key))
+                self.assertNotIn("quit", app.toast)
+            else:
+                app.tick_toast(rain.TOAST_LONG)
+            if app.menu_open:
+                app.handle_key("ESC")
+            self.assertTrue(app.handle_key("ESC"), key)
+
+    def test_leaving_the_menu_or_typing_mode_does_not_count(self):
+        for key in ("m", "t"):
+            app = toast_app([key, "ESC"])
+            self.assertTrue(app.handle_key("ESC"), key)
+            self.assertFalse(app.handle_key("ESC"), key)
+
+    def test_other_ways_to_quit_need_no_second_press(self):
+        for key in ("q", "Q", "\x03", "\x04"):
+            self.assertFalse(toast_app().handle_key(key), repr(key))
+        app = toast_app()
+        app.screensaver = True
+        self.assertFalse(app.handle_key("ESC"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
