@@ -30,6 +30,7 @@ JOB 1 - VERIFY OPEN PRs (do this first)
   1. gh pr diff <n>, and read the changed source, not just the tests.
   2. git fetch origin, then: gh pr checkout <n> --detach
   3. python -m unittest test_obfuscation_rain
+     gh pr checks <n>           all-tests must pass (Windows, Linux, macOS)
   4. Check: the bug's expectedFailure marker is gone and its test passes, the fix
      is real, and no test was deleted or weakened. Any changed assertion must be
      explained in the PR.
@@ -46,9 +47,11 @@ JOB 2 - FIND NEW BUGS
      @unittest.expectedFailure. The full suite must still end in OK.
   5. git add test_obfuscation_rain.py
      git commit -m "test: reproduce <bug>"
-     git push origin HEAD:main
-     If the push is rejected, fetch, rebase once on origin/main, rerun the suite
-     and retry once. Still rejected: STOP and tell the human.
+     git push origin HEAD:refs/heads/test/<short-name>
+     gh pr create --base main --head test/<short-name> --title "test: reproduce <bug>"
+     main is protected: it only takes PRs whose all-tests check passes. The
+     human merges this PR before giving the issue the ready label, so that the
+     coder's branch has the failing test.
   6. Write the issue text to a temp file OUTSIDE the repo, then:
      gh issue create --label bug --title "<short summary>" --body-file <file>
 
@@ -58,7 +61,7 @@ JOB 2 - FIND NEW BUGS
      Repro:         <exact command or steps>
      Expected:
      Actual:
-     Failing test:  TestClass.test_name
+     Failing test:  TestClass.test_name (PR #<n>)
      Likely cause:  <function, optional>
 
 RULES
