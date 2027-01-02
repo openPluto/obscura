@@ -8,14 +8,31 @@ CI result, which tests were removed or changed, and expectedFailure markers
 that were removed. It never changes GitHub. Needs git and gh on PATH, and a
 clean working tree.
 """
+import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 
 TEST_FILE = "test_obfuscation_rain.py"
 
 
+WINDOWS_GH = r"C:\Program Files\GitHub CLI\gh.exe"
+
+
+def find(tool):
+    found = shutil.which(tool)
+    if found is None and tool == "gh" and os.path.exists(WINDOWS_GH):
+        found = WINDOWS_GH      # installed, but this shell's PATH is older
+    return found
+
+
 def run(*cmd):
+    exe = find(cmd[0])
+    if exe is None:
+        sys.exit(f"{cmd[0]} was not found; install it and try again")
+    cmd = (exe,) + cmd[1:]
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     return p.returncode, (p.stdout + p.stderr).strip()
@@ -32,7 +49,6 @@ def main():
                     "title,author,state,headRefName,baseRefName,additions,deletions,files,labels")
     if code:
         return out
-    import json
     pr = json.loads(out)
     files = [f["path"] for f in pr["files"]]
     print(f"#{n} {pr['title']}  [{pr['state']}, {pr['headRefName']} -> {pr['baseRefName']}, "
