@@ -10,14 +10,17 @@ Keys:
     M          open / close the customize menu
     UP / DOWN  choose a setting        (menu open)
     LEFT/RIGHT change the value        (menu open; Enter / Space also cycles)
+    LEFT/RIGHT change the theme        (menu closed)
+    UP / DOWN  faster / slower         (menu closed)
     R          shuffle: random theme and letter wall
+    U          undo the last shuffle; again for the one before
     P          pause / resume the rain
     C          show / hide a clock made of rain
     D          depth: dimmer, slower rain in the background
     G          glitches on / off
     T          typing mode: every key sends a ripple (Tab: menu, Esc: leave)
     K          show / hide the bar with the keys on the bottom row
-    Q or Esc   quit
+    Q          quit (or press Esc twice)
 
 The menu has several pages: Tab or a mouse click switches between them.
 Settings changed while it runs are remembered for the next start.
@@ -225,6 +228,9 @@ RIPPLE_LIFE = 1.6        # seconds
 RIPPLE_SPEED = 14.0      # rows per second
 MAX_RIPPLES = 24
 MAX_TEXT = 200           # longest text that can be typed in the menu
+TOAST_TIME = 1.5         # seconds a short message about a key press stays
+TOAST_LONG = 3.0         # the same, if it says what to press next
+MAX_UNDO = 50            # shuffles that can be undone
 
 # Menu pages after the first one: (title, [(option, label), ...])
 MENU_PAGES = [
@@ -617,6 +623,13 @@ class App:
         self.clock = False
         self.keybar = False       # keys on the bottom row; main() turns it on
         self.bar_keys = {}        # column on the bottom row -> key to press
+        # Short messages about key presses, and what relies on them: arrow keys
+        # without the menu, and Esc asking before it quits. main() turns it on.
+        self.toasts = False
+        self.toast = ""
+        self.toast_left = 0.0     # seconds
+        self.quit_asked = False   # Esc was pressed once
+        self.undo = deque(maxlen=MAX_UNDO)    # (theme, wall) before each shuffle
         self.message = ""
         self.msg_time = MSG_HIDDEN - 2.0    # first appears after 2 s
         self.msg_order = []       # when each letter appears, 0..1
@@ -1497,7 +1510,8 @@ class App:
                     (None, "Left/Right", "change", False, 3),
                     ("\t", "Tab", "page", False, 1), ("m", "M", "close", False, 0),
                     ("k", "K", "hide", False, 4), ("q", "Q", "quit", False, 0)]
-        return [("m", "M", "menu", False, 0), ("r", "R", "shuffle", False, 3),
+        undo = [("u", "U", "undo", False, 4)] if self.undo else []
+        return [("m", "M", "menu", False, 0), ("r", "R", "shuffle", False, 3), *undo,
                 ("p", "P", "resume" if self.paused else "pause", self.paused, 2),
                 ("c", "C", "clock", self.clock, 5), ("d", "D", "depth", self.depth, 6),
                 ("g", "G", "glitch", self.glitch, 7), ("t", "T", "type", False, 4),
@@ -1533,6 +1547,34 @@ class App:
                 c += 1
             c += 2
         return cells
+
+    # ------------------------------------------------------- short messages
+    def show_toast(self, text, seconds=TOAST_TIME):
+        if self.toasts:
+            self.toast = text
+            self.toast_left = seconds
+
+    def tick_toast(self, seconds):
+        """Real time has passed; also called while the rain is paused."""
+        if self.toast:
+            self.toast_left -= seconds
+            if self.toast_left <= 0.0:
+                self.toast = ""
+                self.quit_asked = False
+
+    def build_toast(self, bar):
+        """Cells of the short message: on the bottom row, or above the bar."""
+        row = self.rows - (2 if bar else 1)
+        if not self.toast or self.screensaver:
+            return {}
+        if self.menu_open:
+            self.build_menu()
+            top, _left, height, _width = self.menu_rect
+            if top <= row < top + height:
+                return {}
+        text = f" {self.toast} "[:self.cols]
+        left = (self.cols - len(text)) // 2
+        return {(row, left + n): (glyph, BOX_TITLE) for n, glyph in enumerate(text)}
 
     # -------------------------------------------------------------- drawing
     def draw(self):
@@ -1571,6 +1613,11 @@ class App:
         rain_rows = rows - 1 if bar else rows
         if bar:
             box = {**bar, **(box or {})}
+        toast = self.build_toast(bar)
+        toast_row = -1
+        if toast:
+            box = {**(box or {}), **toast}
+            toast_row = min(toast)[0]
 
         # rain cells (the menu rectangle is skipped while the menu is open)
         for r in range(rain_rows):
@@ -1579,6 +1626,8 @@ class App:
             shift = glitch.get(r, 0) if glitch else 0
             for c in range(cols):
                 if skip_row and bl <= c < bl_end:
+                    continue
+                if r == toast_row and (r, c) in toast:
                     continue
                 i = k = base_i + c
                 if shift:                 # show another cell of this row
@@ -1617,7 +1666,7 @@ class App:
                 last_r = r
                 last_c = c
 
-        # menu and key bar on top
+        # menu, key bar and short message on top
         if box is not None:
             ui = self.ui_sgr
             for (r, c), (glyph, st) in sorted(box.items()):
@@ -1642,6 +1691,10 @@ class App:
     def handle_key(self, key):
         if self.screensaver or key in ("\x03", "\x04"):
             return False
+        quit_asked = self.quit_asked
+        if quit_asked:                     # any other key means no
+            self.quit_asked = False
+            self.toast = ""
         if isinstance(key, tuple):
             if key[0] == "CLICK" and key[2] == self.rows - 1:
                 self.build_bar()
@@ -1655,6 +1708,7 @@ class App:
         if self.ripples and not self.menu_open:
             if key == "ESC":
                 self.ripples = False
+                self.show_toast("Typing mode off")
             elif key == "\t":
                 self.menu_open = True
             else:
@@ -1671,32 +1725,63 @@ class App:
             return True
         if key in ("r", "R"):
             self.shuffle()
+            theme, wall = self._option_values()[:2]
+            self.show_toast(f"{theme} + {wall}   U: undo", TOAST_LONG)
+            return True
+        if key in ("u", "U"):
+            if self.undo_shuffle():
+                theme, wall = self._option_values()[:2]
+                self.show_toast(f"Back to {theme} + {wall}")
+            else:
+                self.show_toast("No shuffle to undo")
             return True
         if key in ("p", "P"):
             self.paused = not self.paused
+            if self.paused:
+                self.show_toast("Paused   P: resume", TOAST_LONG)
+            else:
+                self.show_toast("Resumed")
             return True
         if key in ("c", "C"):
             self.set_effect("clock", not self.clock)
+            self.show_toast("Clock " + ("on" if self.clock else "off"))
             return True
         if key in ("d", "D"):
             self.set_effect("depth", not self.depth)
+            self.show_toast("Depth " + ("on" if self.depth else "off"))
             return True
         if key in ("g", "G"):
             self.set_effect("glitch", not self.glitch)
+            self.show_toast("Glitches " + ("on" if self.glitch else "off"))
             return True
         if key in ("k", "K"):
             self.set_effect("keybar", not self.keybar)
+            if self.keybar:
+                self.show_toast("Key bar on")
+            else:
+                self.show_toast("Key bar hidden   K: show", TOAST_LONG)
             return True
         if key in ("t", "T"):
             self.ripples = not self.ripples
             self.menu_open = self.menu_open and not self.ripples
+            if self.ripples:
+                self.show_toast("Typing mode on   Esc: leave", TOAST_LONG)
+            else:
+                self.show_toast("Typing mode off")
             return True
         if key == "ESC":
             if self.menu_open:
                 self.menu_open = False
                 return True
-            return False
+            if quit_asked or not self.toasts:
+                return False
+            self.quit_asked = True
+            self.show_toast("Press Esc again to quit" if self.cols >= 25
+                            else "Esc again: quit", TOAST_LONG)
+            return True
         if not self.menu_open:
+            if self.toasts:
+                self._quick_key(key)
             return True
         if key == "\t":
             self.show_page((self.page + 1) % len(MENU_PAGES))
@@ -1714,6 +1799,21 @@ class App:
         elif key in ("1", "2", "3", "4"):
             self.menu_row = int(key) - 1
         return True
+
+    def _quick_key(self, key):
+        """Arrow keys while the menu is closed."""
+        if key in ("LEFT", "RIGHT"):
+            self.cycle_option(0, -1 if key == "LEFT" else 1)
+            self.show_toast(f"Theme: {THEMES[self.theme_idx]['name']}")
+        elif key in ("UP", "DOWN"):
+            # unlike in the menu, stop at the ends: UP should never slow it down
+            delta = 1 if key == "UP" else -1
+            end = ""
+            if 0 <= self.speed_idx + delta < len(SPEEDS):
+                self.cycle_option(2, delta)
+            else:
+                end = " (fastest)" if delta > 0 else " (slowest)"
+            self.show_toast(f"Speed: {SPEEDS[self.speed_idx][1]}{end}")
 
     # ------------------------------------------------ the other menu pages
     def show_page(self, page):
@@ -1888,9 +1988,20 @@ class App:
 
     def shuffle(self):
         """Switch to a random other theme and a random other letter wall."""
+        self.undo.append((self.theme_idx, self.charset_idx))
         for row, (key, _label) in enumerate(OPTIONS):
             if key in ("theme", "charset"):
                 self.cycle_option(row, self.rng.randrange(1, len(OPTION_TABLES[key])))
+
+    def undo_shuffle(self):
+        """Bring back the theme and wall from before the last shuffle."""
+        if not self.undo:
+            return False
+        for key, idx in zip(("theme", "charset"), self.undo.pop()):
+            self.set_option(key, idx)
+            self.changed.add(key)
+            self.picked[key] = idx
+        return True
 
     def save_changes(self):
         """Remember the options changed since the last save."""
@@ -1919,6 +2030,7 @@ class App:
             dt = now - last_t
             last_t = now
             self.tick_timer(max(0.0, dt))
+            self.tick_toast(max(0.0, dt))
             if dt > 0.12:
                 dt = 0.12
             elif dt < 0.0:
@@ -2310,14 +2422,17 @@ keys and mouse:
   Mouse            click a page, an option, or < to go back; wheel to move
   UP / DOWN        choose a setting        (menu open)
   LEFT / RIGHT     change the value        (menu open; Enter/Space also cycles)
+  LEFT / RIGHT     change the theme        (menu closed)
+  UP / DOWN        faster / slower         (menu closed)
   R                shuffle: random theme and letter wall
+  U                undo the last shuffle; again for the one before
   P                pause / resume the rain
   C                show / hide the clock
   D                depth on / off
   G                glitches on / off
   T                typing mode on / off (in it, Tab opens the menu, Esc leaves)
   K                show / hide the bar with the keys; its keys can be clicked
-  Q or Esc         quit
+  Q                quit (or press Esc twice)
 """
 
 CLI_FLAGS = {
@@ -2433,6 +2548,7 @@ def main(argv=None, settings_file=None, mouse=False):
         raise SystemExit(f"{custom}: {e}")
     app = App(cols, rows)
     app.keybar = True
+    app.toasts = True
     if settings_file:
         app.settings_file = settings_file
         for key, idx in load_settings(settings_file).items():
