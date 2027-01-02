@@ -28,14 +28,17 @@ def find(tool):
     return found
 
 
-def run(*cmd):
+def run(*cmd, merge=False):
     exe = find(cmd[0])
     if exe is None:
         sys.exit(f"{cmd[0]} was not found; install it and try again")
     cmd = (exe,) + cmd[1:]
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
-    return p.returncode, (p.stdout + p.stderr).strip()
+    # gh prints hints on stderr even when it works, so keep that out of
+    # the data unless it is needed to explain a failure (or unittest's report).
+    text = p.stdout + p.stderr if merge or p.returncode else p.stdout
+    return p.returncode, text.strip()
 
 
 def main():
@@ -78,7 +81,7 @@ def main():
     if TEST_FILE not in files and "obfuscation_rain.py" in files:
         print("NOTE: the app changed but no tests were added or changed")
 
-    code, out = run(sys.executable, "-m", "unittest", "test_obfuscation_rain")
+    code, out = run(sys.executable, "-m", "unittest", "test_obfuscation_rain", merge=True)
     tail = [l for l in out.splitlines() if l.strip()][-3:]
     print("suite:", " | ".join(tail) if code else next((l for l in tail if l.startswith("Ran")), "") + " OK")
     code, out = run("gh", "pr", "checks", n)
