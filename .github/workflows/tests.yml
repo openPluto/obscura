@@ -23,7 +23,7 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
         python: ["3.14"]
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04      # ubuntu-latest no longer has Python 3.8
             python: "3.8"      # the oldest version in pyproject.toml
     steps:
       - uses: actions/checkout@v7
